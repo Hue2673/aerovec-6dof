@@ -206,6 +206,6 @@ describe('Phase 2d: Full Asset Zod Schema, Provenance Manifest & Sign Convention
       loadJson('assets/engines/mr_glide_motor.json')
     );
     expect(mr.jetVanes).toBeUndefined();
-    expect(mr.motor.config.burnTimeSec).toBe(11.0);
+    expect(mr.motor.burnTimeSec).toBe(11.0);
   });
 });

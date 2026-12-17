@@ -94,8 +94,8 @@ export function evaluateDrydenDerivative(
   const wv = V / cfg.lengthV;
   const ww = V / cfg.lengthW;
 
-  // Longitudinal: 1st order
-  outDeriv[derivOff] = -wu * xu + cfg.sigmaU * Math.sqrt((2 * wu) / Math.PI) * etaU;
+  // Longitudinal: 1st order (单位双边谱白噪声激励下 Var(u_g) = sigmaU^2)
+  outDeriv[derivOff] = -wu * xu + cfg.sigmaU * Math.sqrt(2 * wu) * etaU;
 
   // Lateral: 2nd order controllable canonical form
   outDeriv[derivOff + 1] = xv2;
@@ -137,7 +137,7 @@ export function evaluateDrydenGustBody(
 
   outGust[outOff] = xu;
   outGust[outOff + 1] =
-    cfg.sigmaV * Math.sqrt(cfg.lengthV / (Math.PI * V)) * (wv * wv * xv1 + sqrt3 * wv * xv2);
+    cfg.sigmaV * Math.sqrt(cfg.lengthV / V) * (wv * wv * xv1 + sqrt3 * wv * xv2);
   outGust[outOff + 2] =
-    cfg.sigmaW * Math.sqrt(cfg.lengthW / (Math.PI * V)) * (ww * ww * xw1 + sqrt3 * ww * xw2);
+    cfg.sigmaW * Math.sqrt(cfg.lengthW / V) * (ww * ww * xw1 + sqrt3 * ww * xw2);
 }

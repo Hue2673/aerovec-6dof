@@ -278,12 +278,23 @@ export class JetVanes {
         v.actuator.minPos,
         v.actuator.maxPos
       );
-      const { effectiveSin, stalled } = evaluateVaneEffectiveSin(
-        delta,
-        v.stallAngleRad,
-        v.postStallFloorRatio
-      );
-      if (stalled) out.anyStalled = true;
+      const absD = Math.abs(delta);
+      let effectiveSin: number;
+      if (absD === 0) {
+        effectiveSin = 0;
+      } else if (absD <= v.stallAngleRad) {
+        effectiveSin = Math.sin(delta);
+      } else {
+        out.anyStalled = true;
+        const sign = delta >= 0 ? 1 : -1;
+        const peakSin = Math.sin(v.stallAngleRad);
+        const excess = absD - v.stallAngleRad;
+        const decayWidth = Math.max(0.15, v.stallAngleRad * 0.6);
+        const ratio = excess / decayWidth;
+        const envelope =
+          v.postStallFloorRatio + (1 - v.postStallFloorRatio) * Math.exp(-ratio * ratio);
+        effectiveSin = sign * peakSin * envelope;
+      }
 
       const fMag = cleanZero(v.liftGainK * grossThrustN * effectiveSin);
       out.perVaneForceN[i] = fMag;

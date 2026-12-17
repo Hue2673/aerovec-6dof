@@ -378,6 +378,20 @@ export function buildVehiclePhysicsComponents(
     throw new Error(`Expected solid_rocket engine for vehicle "${vehicle.id}", got "${parsedEng.kind}"`);
   }
 
+  const propSched = parsedEng.propellantSchedule;
+  const fullPropPositionM: readonly [number, number, number] =
+    propSched && propSched.fractionGrid.length > 0
+      ? [
+          propSched.cgXM[propSched.fractionGrid.length - 1]!,
+          propSched.cgYM[propSched.fractionGrid.length - 1]!,
+          propSched.cgZM[propSched.fractionGrid.length - 1]!
+        ]
+      : vehicle.propellantMass.positionM;
+  const emptyPropPositionM: readonly [number, number, number] | undefined =
+    propSched && propSched.fractionGrid.length > 0
+      ? [propSched.cgXM[0]!, propSched.cgYM[0]!, propSched.cgZM[0]!]
+      : undefined;
+
   const massModel = new MassPropertiesModel({
     airframe: vehicle.airframeMass,
     variableMasses: [
@@ -385,7 +399,8 @@ export function buildVehiclePhysicsComponents(
         id: vehicle.propellantMass.id,
         initialMassKg: vehicle.propellantMass.initialMassKg,
         maxMassKg: vehicle.propellantMass.maxMassKg,
-        fullPositionM: vehicle.propellantMass.positionM,
+        fullPositionM: fullPropPositionM,
+        emptyPositionM: emptyPropPositionM,
         fullInertia: vehicle.propellantMass.fullInertia,
         emptyCutoffKg: vehicle.propellantMass.emptyCutoffKg
       }

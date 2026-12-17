@@ -240,6 +240,7 @@ export class TurbofanEngine {
   public readonly rotorSpinDir: 1 | -1;
 
   private readonly config: TurbofanEngineConfig;
+  private readonly maxTablePla: number;
   private readonly thrustCursor: HuntCursor = createHuntCursor(3);
   private readonly flowCursor: HuntCursor = createHuntCursor(3);
   private readonly sfcCursor: HuntCursor = createHuntCursor(2);
@@ -247,6 +248,8 @@ export class TurbofanEngine {
   private readonly plaCursor: HuntCursor = createHuntCursor(1);
   private readonly armTmp = createVec3();
   private readonly nozzleEvalTmp: TvcNozzleEvaluation = createTvcNozzleEvaluation();
+  private inletThrustFactorTmp = 1;
+  private inletFlowFactorTmp = 1;
 
   constructor(config: TurbofanEngineConfig) {
     validateTable3D(`${config.id}.grossThrustTable`, config.grossThrustTable);
@@ -265,6 +268,8 @@ export class TurbofanEngine {
     }
 
     this.config = config;
+    const plaGrid = config.grossThrustTable.plaGrid;
+    this.maxTablePla = plaGrid[plaGrid.length - 1] ?? 1.0;
     this.id = config.id;
     this.fidelity = config.fidelity;
     this.provenance = config.provenance;
@@ -275,6 +280,11 @@ export class TurbofanEngine {
     this.rotorMaxOmegaRadS = config.rotor.maxRpm * RPM_TO_RAD_S;
     this.rotorIdleRpmRatio = clampValue(config.rotor.idleRpmRatio ?? 0.55, 0, 1);
     this.rotorSpinDir = config.rotor.spinDir;
+  }
+
+  /** 只读加力配置视图（避免外部直接访问私有 config） */
+  public get afterburnerConfig(): AfterburnerConfig | undefined {
+    return this.config.afterburner;
   }
 
   /** 将归一化油门 [0, 1] 映射为 PLA */
@@ -327,29 +337,35 @@ export class TurbofanEngine {
   }
 
   /**
-   * 计算进气畸变保留系数（迎角/总来流角超过 alphaStartRad 后平滑衰减）。
+   * 原地计算进气畸变保留系数（零堆分配，结果写入 inletThrustFactorTmp / inletFlowFactorTmp）。
    */
-  private evaluateInletFactors(
-    airspeedBodyMS: Float64Array
-  ): { thrustFactor: number; flowFactor: number } {
+  private computeInletFactors(airspeedBodyMS: Float64Array): void {
     const dist = this.config.inletDistortion;
-    if (!dist) return { thrustFactor: 1, flowFactor: 1 };
+    if (!dist) {
+      this.inletThrustFactorTmp = 1;
+      this.inletFlowFactorTmp = 1;
+      return;
+    }
     const speed = vec3Norm(airspeedBodyMS);
-    if (speed <= 1e-6) return { thrustFactor: 1, flowFactor: 1 };
+    if (speed <= 1e-6) {
+      this.inletThrustFactorTmp = 1;
+      this.inletFlowFactorTmp = 1;
+      return;
+    }
 
     // 总来流轴向夹角 theta = acos(u / V)（大迎角及大侧滑均会引起进气道口分离畸变）
     const cosAngle = clampValue(airspeedBodyMS[0]! / speed, -1, 1);
     const totalAngle = Math.acos(cosAngle);
     if (totalAngle <= dist.alphaStartRad) {
-      return { thrustFactor: 1, flowFactor: 1 };
+      this.inletThrustFactorTmp = 1;
+      this.inletFlowFactorTmp = 1;
+      return;
     }
     const span = Math.max(1e-6, dist.alphaFullRad - dist.alphaStartRad);
     const w = smoothstep01((totalAngle - dist.alphaStartRad) / span);
     const maxFlowLoss = dist.maxMassFlowLossFraction ?? dist.maxThrustLossFraction;
-    return {
-      thrustFactor: 1 - dist.maxThrustLossFraction * w,
-      flowFactor: 1 - maxFlowLoss * w
-    };
+    this.inletThrustFactorTmp = 1 - dist.maxThrustLossFraction * w;
+    this.inletFlowFactorTmp = 1 - maxFlowLoss * w;
   }
 
   /**
@@ -423,7 +439,7 @@ export class TurbofanEngine {
       const corePla = s * ab.milMaxPla;
       if (input.discrete.afterburnerLit && plaCmd > ab.milMaxPla) {
         effectivePla = Math.max(corePla, plaCmd);
-        const abSpan = Math.max(1e-6, 1 - ab.milMaxPla);
+        const abSpan = Math.max(1e-6, this.maxTablePla - ab.milMaxPla);
         abFrac = clampValue((effectivePla - ab.milMaxPla) / abSpan, 0, 1);
       } else {
         effectivePla = Math.min(corePla, ab.milMaxPla);
@@ -435,7 +451,9 @@ export class TurbofanEngine {
     // 3. 查 F_gross(M, h, PLA) 与 mdot_air(M, h, PLA) 分离表（表外严格钳位）
     const mach = input.mach < 0 ? 0 : input.mach;
     const alt = input.altitudeM;
-    const { thrustFactor, flowFactor } = this.evaluateInletFactors(input.airspeedBodyMS);
+    this.computeInletFactors(input.airspeedBodyMS);
+    const thrustFactor = this.inletThrustFactorTmp;
+    const flowFactor = this.inletFlowFactorTmp;
     out.inletEfficiency = thrustFactor;
 
     let grossThrust = 0;

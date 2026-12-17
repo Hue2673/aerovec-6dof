@@ -45,7 +45,7 @@ function loadJson(relPath: string): unknown {
 
 interface FighterRuntime {
   readonly massModel: MassPropertiesModel;
-  readonly body: SixDofBody<unknown>;
+  readonly body: SixDofBody<undefined>;
   readonly aero: ReturnType<typeof buildAirframeAeroEngine>;
   readonly units: BuiltTurbofanUnit[];
 }
@@ -108,7 +108,7 @@ function trimAndLinearizeFighter(
     state[STATE_IDX_POS] = 0;
     state[STATE_IDX_POS + 1] = 0;
     state[STATE_IDX_POS + 2] = -altitudeM;
-    quatFromEulerZYX(state, 0, theta, phi, STATE_IDX_QUAT);
+    quatFromEulerZYX(state, phi, theta, 0, STATE_IDX_QUAT);
     state[STATE_IDX_VEL] = u;
     state[STATE_IDX_VEL + 1] = v;
     state[STATE_IDX_VEL + 2] = w;
@@ -119,7 +119,7 @@ function trimAndLinearizeFighter(
     const discrete = createTurbofanDiscreteState(throttle);
     // 配平静态推力：若油门大于加力门槛，视为已点燃加力稳态
     const pla = rt.units[0]!.engine.mapThrottleToPla(throttle);
-    const abCfg = rt.units[0]!.engine.config.afterburner;
+    const abCfg = rt.units[0]!.engine.afterburnerConfig;
     if (abCfg && pla >= abCfg.ignitePla) {
       discrete.afterburnerLit = true;
     }

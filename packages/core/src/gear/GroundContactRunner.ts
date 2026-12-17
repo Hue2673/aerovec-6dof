@@ -86,6 +86,7 @@ export class GroundContactRunner<TDiscreteCtx = undefined> {
   private readonly internalCtx: InternalCoupledCtx<TDiscreteCtx>;
   private readonly sixDofOpts: {
     gravityMode: GravityMode;
+    stepDtSec: number;
     readonly discreteCtx: InternalCoupledCtx<TDiscreteCtx>;
     readonly evaluator: ForceMomentEvaluator<InternalCoupledCtx<TDiscreteCtx>>;
   };
@@ -109,6 +110,7 @@ export class GroundContactRunner<TDiscreteCtx = undefined> {
 
     this.sixDofOpts = {
       gravityMode: 'inverse_square',
+      stepDtSec: gear.baseStepDtSec,
       discreteCtx: this.internalCtx,
       evaluator: this.coupledLoadsEvaluator
     };
@@ -229,6 +231,7 @@ export class GroundContactRunner<TDiscreteCtx = undefined> {
     this.internalCtx.activeControl = activeControl;
     this.internalCtx.summary = summary;
     this.sixDofOpts.gravityMode = options.gravityMode ?? 'inverse_square';
+    this.sixDofOpts.stepDtSec = dtSub;
 
     let tCur = t;
     for (let s = 0; s < nSub; s++) {

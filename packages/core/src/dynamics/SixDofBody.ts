@@ -100,6 +100,8 @@ export interface SixDofStepOptions<TDiscreteCtx> {
   readonly gravityMode?: GravityMode;
   readonly evaluator: ForceMomentEvaluator<TDiscreteCtx>;
   readonly discreteCtx: TDiscreteCtx;
+  /** 外部耦合 RK4 直接调用 computeDerivative 时透传的当前子步长 (s)，用于启用 1.5*mdot*dt 自适应空箱截止 */
+  readonly stepDtSec?: number;
 }
 
 /**
@@ -234,6 +236,7 @@ export class SixDofBody<TDiscreteCtx = undefined> {
     mat3MulVec(outDeriv, mass.inertiaInv, this.netMomentTmp, STATE_IDX_OMEGA, 0, 0);
 
     // 9. 可变质量导数（带步长自适应空箱 C^1 平滑截止，数学保证 RK4 任意子阶段内 m_i >= 0）
+    const dtEff = options.stepDtSec ?? this.activeStepDt;
     const nVar = this.massModel.variableMassCount;
     for (let i = 0; i < nVar; i++) {
       const vm = this.massModel.variableMasses[i]!;
@@ -241,7 +244,7 @@ export class SixDofBody<TDiscreteCtx = undefined> {
       const cmdRate = this.loads.commandedBurnRatesKgS[i]!;
       const cfgCutoff = vm.emptyCutoffKg ?? 1e-3;
       const adaptiveCutoff =
-        this.activeStepDt > 0 ? Math.max(cfgCutoff, 1.5 * cmdRate * this.activeStepDt) : cfgCutoff;
+        dtEff > 0 ? Math.max(cfgCutoff, 1.5 * cmdRate * dtEff) : cfgCutoff;
       const effRate = smoothMassFlowCutoff(curM, cmdRate, adaptiveCutoff);
       outDeriv[STATE_IDX_VAR_MASS + i] = -effRate;
     }
