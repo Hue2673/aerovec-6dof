@@ -1,0 +1,20 @@
+{
+  "name": "aerovec-6dof",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "node ./node_modules/typescript/bin/tsc -b packages/core",
+    "test": "node ./node_modules/vitest/vitest.mjs run",
+    "test:phase1": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

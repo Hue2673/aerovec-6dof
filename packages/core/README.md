@@ -1,0 +1,18 @@
+# `@aerovec/core`
+
+AeroVec-6DOF 的零 DOM 依赖纯 TypeScript 6-DOF 物理、环境、推进与控制内核。
+
+## 核心约定
+
+- **单位制**：全链路 SI 国际单位制（m, kg, s, N, rad）。
+- **坐标系**：机体系 FRD（X 向前、Y 向右、Z 向下），世界系 NED（X 正北、Y 正东、Z 向下，平地球非旋转假设，海拔 $h = -D$）。
+- **符号消歧**：姿态四元数 $\mathfrak{q} = [q_0, q_1, q_2, q_3]$（标量在前），机体系速度 $\vec{v}_b = [u, v, w]$，机体系角速度 $\vec{\omega}_b = [p, q, r]$。
+- **零堆分配热路径**：数学运算、插值、质量合成与 RK4 积分均在预分配 `Float64Array` 上原地执行；内核禁用 `Math.random`。
+
+## 阶段 1 模块说明
+
+- `src/math/`：预分配 `Vec3` / `Mat3` / `Quat` 原地运算、FRD/NED/Wind 变换、Hunt 区间缓存插值、`SeededPRNG` 与预分配工作区 RK4。
+- `src/atmosphere/`：ISA 1976 标准大气（几何高度转位势高度 $H = R_e h / (R_e + h)$）、可配置重力模型与 MIL-F-8785C 连续 Dryden 成形滤波器。
+- `src/mass/`：多部件质量合成、平行轴定理、完整对称 $3 \times 3$ 惯量张量（含 $I_{xz}$）与空箱 $C^1$ 平滑质量流量截止。
+- `src/dynamics/`：6-DOF 刚体与 Thomson 变质量动力学核（含火箭射流阻尼、转子陀螺与加速反扭）以及连续/解析指数离散作动器。
+- `src/fixtures/nasa_tm218675/`：NASA/TM-2015-218675 6-DOF 外部基准夹具配置。
