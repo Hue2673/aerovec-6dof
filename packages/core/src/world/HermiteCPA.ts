@@ -21,25 +21,118 @@ export interface HermiteCpaResult {
   readonly relativeVelMS: Float64Array;
 }
 
+export interface MutableHermiteCpaResult {
+  tOffsetSec: number;
+  distanceM: number;
+  readonly relativePosM: Float64Array;
+  readonly relativeVelMS: Float64Array;
+}
+
+export function createHermiteCpaResult(): MutableHermiteCpaResult {
+  return {
+    tOffsetSec: 0,
+    distanceM: 0,
+    relativePosM: createVec3(),
+    relativeVelMS: createVec3()
+  };
+}
+
+function evalHermiteDistSq(
+  s: number,
+  c0x: number,
+  c0y: number,
+  c0z: number,
+  c1x: number,
+  c1y: number,
+  c1z: number,
+  c2x: number,
+  c2y: number,
+  c2z: number,
+  c3x: number,
+  c3y: number,
+  c3z: number
+): number {
+  const px = c0x + s * (c1x + s * (c2x + s * c3x));
+  const py = c0y + s * (c1y + s * (c2y + s * c3y));
+  const pz = c0z + s * (c1z + s * (c2z + s * c3z));
+  return px * px + py * py + pz * pz;
+}
+
+function evalHermiteG(
+  s: number,
+  c0x: number,
+  c0y: number,
+  c0z: number,
+  c1x: number,
+  c1y: number,
+  c1z: number,
+  c2x: number,
+  c2y: number,
+  c2z: number,
+  c3x: number,
+  c3y: number,
+  c3z: number
+): number {
+  const px = c0x + s * (c1x + s * (c2x + s * c3x));
+  const py = c0y + s * (c1y + s * (c2y + s * c3y));
+  const pz = c0z + s * (c1z + s * (c2z + s * c3z));
+  const vx = c1x + s * (2 * c2x + 3 * s * c3x);
+  const vy = c1y + s * (2 * c2y + 3 * s * c3y);
+  const vz = c1z + s * (2 * c2z + 3 * s * c3z);
+  return px * vx + py * vy + pz * vz;
+}
+
+function evalHermiteGp(
+  s: number,
+  c0x: number,
+  c0y: number,
+  c0z: number,
+  c1x: number,
+  c1y: number,
+  c1z: number,
+  c2x: number,
+  c2y: number,
+  c2z: number,
+  c3x: number,
+  c3y: number,
+  c3z: number
+): number {
+  const px = c0x + s * (c1x + s * (c2x + s * c3x));
+  const py = c0y + s * (c1y + s * (c2y + s * c3y));
+  const pz = c0z + s * (c1z + s * (c2z + s * c3z));
+  const vx = c1x + s * (2 * c2x + 3 * s * c3x);
+  const vy = c1y + s * (2 * c2y + 3 * s * c3y);
+  const vz = c1z + s * (2 * c2z + 3 * s * c3z);
+  const ax = 2 * c2x + 6 * s * c3x;
+  const ay = 2 * c2y + 6 * s * c3y;
+  const az = 2 * c2z + 6 * s * c3z;
+  return vx * vx + vy * vy + vz * vz + px * ax + py * ay + pz * az;
+}
+
 /**
- * 求解单步内三次 Hermite 插值相对轨迹的精确最近接近点（CPA）。
+ * 零堆分配原地求解单步内三次 Hermite 插值相对轨迹的精确最近接近点（CPA）。
  */
-export function solveCubicHermiteCPA(
+export function solveCubicHermiteCPAInPlace(
   pRel0: Float64Array,
   vRel0: Float64Array,
   pRel1: Float64Array,
   vRel1: Float64Array,
-  dtSec: number
+  dtSec: number,
+  out: MutableHermiteCpaResult
 ): HermiteCpaResult {
   if (dtSec <= 0) {
-    const pos = createVec3(pRel0[0]!, pRel0[1]!, pRel0[2]!);
-    const vel = createVec3(vRel0[0]!, vRel0[1]!, vRel0[2]!);
-    return {
-      tOffsetSec: 0,
-      distanceM: Math.hypot(pos[0]!, pos[1]!, pos[2]!),
-      relativePosM: pos,
-      relativeVelMS: vel
-    };
+    const px0 = pRel0[0]!;
+    const py0 = pRel0[1]!;
+    const pz0 = pRel0[2]!;
+    out.tOffsetSec = 0;
+    out.distanceM = Math.hypot(px0, py0, pz0);
+    out.relativePosM[0] = px0;
+    out.relativePosM[1] = py0;
+    out.relativePosM[2] = pz0;
+    out.relativeVelMS[0] = vRel0[0]!;
+    out.relativeVelMS[1] = vRel0[1]!;
+    out.relativeVelMS[2] = vRel0[2]!;
+    return out;
   }
 
   // 三次 Hermite 幂基系数：p(s) = c0 + c1*s + c2*s^2 + c3*s^3, s ∈ [0, 1]
@@ -72,42 +165,10 @@ export function solveCubicHermiteCPA(
   const c3y = -2 * dy + m0y + m1y;
   const c3z = -2 * dz + m0z + m1z;
 
-  const evalDistSq = (s: number): number => {
-    const px = c0x + s * (c1x + s * (c2x + s * c3x));
-    const py = c0y + s * (c1y + s * (c2y + s * c3y));
-    const pz = c0z + s * (c1z + s * (c2z + s * c3z));
-    return px * px + py * py + pz * pz;
-  };
-
-  // g(s) = 0.5 * D'(s) = p(s) · p'(s)
-  const evalG = (s: number): number => {
-    const px = c0x + s * (c1x + s * (c2x + s * c3x));
-    const py = c0y + s * (c1y + s * (c2y + s * c3y));
-    const pz = c0z + s * (c1z + s * (c2z + s * c3z));
-    const vx = c1x + s * (2 * c2x + 3 * s * c3x);
-    const vy = c1y + s * (2 * c2y + 3 * s * c3y);
-    const vz = c1z + s * (2 * c2z + 3 * s * c3z);
-    return px * vx + py * vy + pz * vz;
-  };
-
-  // g'(s) = p'(s)·p'(s) + p(s)·p''(s)
-  const evalGp = (s: number): number => {
-    const px = c0x + s * (c1x + s * (c2x + s * c3x));
-    const py = c0y + s * (c1y + s * (c2y + s * c3y));
-    const pz = c0z + s * (c1z + s * (c2z + s * c3z));
-    const vx = c1x + s * (2 * c2x + 3 * s * c3x);
-    const vy = c1y + s * (2 * c2y + 3 * s * c3y);
-    const vz = c1z + s * (2 * c2z + 3 * s * c3z);
-    const ax = 2 * c2x + 6 * s * c3x;
-    const ay = 2 * c2y + 6 * s * c3y;
-    const az = 2 * c2z + 6 * s * c3z;
-    return vx * vx + vy * vy + vz * vz + px * ax + py * ay + pz * az;
-  };
-
   // 1. 端点检查
   let bestS = 0;
-  let bestDistSq = evalDistSq(0);
-  const d1 = evalDistSq(1);
+  let bestDistSq = evalHermiteDistSq(0, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
+  const d1 = evalHermiteDistSq(1, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
   if (d1 < bestDistSq) {
     bestDistSq = d1;
     bestS = 1;
@@ -116,18 +177,18 @@ export function solveCubicHermiteCPA(
   // 2. 16 区间扫描 g(s) 的负-正过零点（所有局部极小值），并以牛顿-二分混合精化至 1e-14
   const SAMPLES = 16;
   let sPrev = 0;
-  let gPrev = evalG(0);
+  let gPrev = evalHermiteG(0, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
 
   for (let i = 1; i <= SAMPLES; i++) {
     const sCur = i / SAMPLES;
-    const gCur = evalG(sCur);
+    const gCur = evalHermiteG(sCur, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
 
     if (gPrev <= 0 && gCur >= 0) {
       let lo = sPrev;
       let hi = sCur;
       let s = 0.5 * (lo + hi);
       for (let iter = 0; iter < 32; iter++) {
-        const gVal = evalG(s);
+        const gVal = evalHermiteG(s, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
         if (Math.abs(gVal) < 1e-15 || hi - lo < 1e-14) {
           break;
         }
@@ -136,7 +197,7 @@ export function solveCubicHermiteCPA(
         } else {
           hi = s;
         }
-        const gp = evalGp(s);
+        const gp = evalHermiteGp(s, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
         let sNext = 0.5 * (lo + hi);
         if (gp > 1e-12) {
           const newton = s - gVal / gp;
@@ -147,7 +208,7 @@ export function solveCubicHermiteCPA(
         s = sNext;
       }
 
-      const dSq = evalDistSq(s);
+      const dSq = evalHermiteDistSq(s, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
       if (dSq < bestDistSq) {
         bestDistSq = dSq;
         bestS = s;
@@ -167,10 +228,33 @@ export function solveCubicHermiteCPA(
   const vy = (c1y + bestS * (2 * c2y + 3 * bestS * c3y)) * invDt;
   const vz = (c1z + bestS * (2 * c2z + 3 * bestS * c3z)) * invDt;
 
-  return {
-    tOffsetSec: bestS * dtSec,
-    distanceM: Math.sqrt(Math.max(0, bestDistSq)),
-    relativePosM: createVec3(px, py, pz),
-    relativeVelMS: createVec3(vx, vy, vz)
-  };
+  out.tOffsetSec = bestS * dtSec;
+  out.distanceM = Math.sqrt(Math.max(0, bestDistSq));
+  out.relativePosM[0] = px;
+  out.relativePosM[1] = py;
+  out.relativePosM[2] = pz;
+  out.relativeVelMS[0] = vx;
+  out.relativeVelMS[1] = vy;
+  out.relativeVelMS[2] = vz;
+  return out;
+}
+
+/**
+ * 求解单步内三次 Hermite 插值相对轨迹的精确最近接近点（CPA）。
+ */
+export function solveCubicHermiteCPA(
+  pRel0: Float64Array,
+  vRel0: Float64Array,
+  pRel1: Float64Array,
+  vRel1: Float64Array,
+  dtSec: number
+): HermiteCpaResult {
+  return solveCubicHermiteCPAInPlace(
+    pRel0,
+    vRel0,
+    pRel1,
+    vRel1,
+    dtSec,
+    createHermiteCpaResult()
+  );
 }

@@ -14,5 +14,6 @@
 ```bash
 npm run typecheck
 npm run test:phase1
+npm run test:phase3
 npm test
 ```

@@ -9,12 +9,10 @@
  * - 支持 5 种模式：normal / envelope_off / post_stall / spin_entry / spin_recovery。
  */
 
-import { ISA_G0 } from '../atmosphere/ISA1976.js';
 import { clampValue } from '../dynamics/Actuator.js';
 import { createTvcNozzleEvaluation, type TvcNozzleEvaluation } from '../propulsion/TvcNozzle.js';
 import type { BuiltTurbofanUnit } from '../schema/AssetLoader.js';
 import type { AirframeAsset } from '../schema/assetSchemas.js';
-import { solveLinearSystem } from '../tools/DenseLinAlg.js';
 
 export type FighterFcsMode =
   | 'normal'
@@ -59,6 +57,20 @@ export interface FighterFcsOutput {
   throttleCmd: number;
   /** 与 airframe.engines 一一对应的各喷口轴偏转角指令 (rad) */
   readonly nozzleAngleCmdsRad: Float64Array[];
+}
+
+export interface FighterTvcFcsSnapshot {
+  readonly deltaETrimRad: number;
+  readonly nzIntegral: number;
+  readonly alphaIntegral: number;
+  readonly prevMode: FighterFcsMode;
+  readonly output: {
+    readonly deltaECmdRad: number;
+    readonly deltaACmdRad: number;
+    readonly deltaRCmdRad: number;
+    readonly throttleCmd: number;
+    readonly nozzleAngleCmdsRad: readonly (readonly number[])[];
+  };
 }
 
 const DEG2RAD = Math.PI / 180;
@@ -147,6 +159,108 @@ export class FighterTvcFcs {
     }
   }
 
+  public exportSnapshot(): FighterTvcFcsSnapshot {
+    const nozzleSnap: number[][] = [];
+    for (let i = 0; i < this.output.nozzleAngleCmdsRad.length; i++) {
+      nozzleSnap.push(Array.from(this.output.nozzleAngleCmdsRad[i]!));
+    }
+    return {
+      deltaETrimRad: this.deltaETrimRad,
+      nzIntegral: this.nzIntegral,
+      alphaIntegral: this.alphaIntegral,
+      prevMode: this.prevMode,
+      output: {
+        deltaECmdRad: this.output.deltaECmdRad,
+        deltaACmdRad: this.output.deltaACmdRad,
+        deltaRCmdRad: this.output.deltaRCmdRad,
+        throttleCmd: this.output.throttleCmd,
+        nozzleAngleCmdsRad: nozzleSnap
+      }
+    };
+  }
+
+  public importSnapshot(snapshot: FighterTvcFcsSnapshot): void {
+    this.deltaETrimRad = snapshot.deltaETrimRad;
+    this.nzIntegral = snapshot.nzIntegral;
+    this.alphaIntegral = snapshot.alphaIntegral;
+    this.prevMode = snapshot.prevMode;
+    this.output.deltaECmdRad = snapshot.output.deltaECmdRad;
+    this.output.deltaACmdRad = snapshot.output.deltaACmdRad;
+    this.output.deltaRCmdRad = snapshot.output.deltaRCmdRad;
+    this.output.throttleCmd = snapshot.output.throttleCmd;
+    if (snapshot.output.nozzleAngleCmdsRad.length !== this.output.nozzleAngleCmdsRad.length) {
+      throw new Error(
+        `FighterTvcFcs nozzle unit count mismatch: expected ${this.output.nozzleAngleCmdsRad.length}, got ${snapshot.output.nozzleAngleCmdsRad.length}`
+      );
+    }
+    for (let i = 0; i < this.output.nozzleAngleCmdsRad.length; i++) {
+      const dst = this.output.nozzleAngleCmdsRad[i]!;
+      const src = snapshot.output.nozzleAngleCmdsRad[i]!;
+      if (src.length !== dst.length) {
+        throw new Error(
+          `FighterTvcFcs nozzle axis count mismatch at unit ${i}: expected ${dst.length}, got ${src.length}`
+        );
+      }
+      for (let j = 0; j < dst.length; j++) {
+        dst[j] = src[j]!;
+      }
+    }
+  }
+
+  /**
+   * 零堆分配原地列主元高斯消元求解 AMat * solVec = rhsVec（直接改写预分配工作区）。
+   */
+  private solveLinearInPlace(n: number): boolean {
+    const M = this.AMat;
+    const rhs = this.rhsVec;
+    const x = this.solVec;
+
+    for (let col = 0; col < n; col++) {
+      let pivotRow = col;
+      let maxAbs = Math.abs(M[col * n + col]!);
+      for (let row = col + 1; row < n; row++) {
+        const v = Math.abs(M[row * n + col]!);
+        if (v > maxAbs) {
+          maxAbs = v;
+          pivotRow = row;
+        }
+      }
+      if (maxAbs <= 1e-18 || !Number.isFinite(maxAbs)) {
+        return false;
+      }
+      if (pivotRow !== col) {
+        for (let j = col; j < n; j++) {
+          const tmp = M[col * n + j]!;
+          M[col * n + j] = M[pivotRow * n + j]!;
+          M[pivotRow * n + j] = tmp;
+        }
+        const tmpRhs = rhs[col]!;
+        rhs[col] = rhs[pivotRow]!;
+        rhs[pivotRow] = tmpRhs;
+      }
+
+      const diag = M[col * n + col]!;
+      for (let row = col + 1; row < n; row++) {
+        const factor = M[row * n + col]! / diag;
+        if (factor === 0) continue;
+        M[row * n + col] = 0;
+        for (let j = col + 1; j < n; j++) {
+          M[row * n + j] = M[row * n + j]! - factor * M[col * n + j]!;
+        }
+        rhs[row] = rhs[row]! - factor * rhs[col]!;
+      }
+    }
+
+    for (let row = n - 1; row >= 0; row--) {
+      let sum = rhs[row]!;
+      for (let j = row + 1; j < n; j++) {
+        sum -= M[row * n + j]! * x[j]!;
+      }
+      x[row] = sum / M[row * n + row]!;
+    }
+    return true;
+  }
+
   /**
    * 实时计算全部喷口轴对瞬时质心的 3xM 矢量力矩控制效能矩阵 B_tvc，
    * 并求解加权阻尼最小二乘：(B^T W B + lambda I) delta = B^T W M_des。
@@ -229,10 +343,7 @@ export class FighterTvcFcs {
       this.AMat[i * M + i] = this.AMat[i * M + i]! + lambda;
     }
 
-    let sol: Float64Array;
-    try {
-      sol = solveLinearSystem(this.AMat, this.rhsVec, M);
-    } catch {
+    if (!this.solveLinearInPlace(M)) {
       for (let i = 0; i < this.output.nozzleAngleCmdsRad.length; i++) {
         this.output.nozzleAngleCmdsRad[i]!.fill(0);
       }
@@ -244,14 +355,13 @@ export class FighterTvcFcs {
       const outArr = this.output.nozzleAngleCmdsRad[uIdx]!;
       for (let aIdx = 0; aIdx < outArr.length; aIdx++) {
         outArr[aIdx] = clampValue(
-          sol[idx]!,
+          this.solVec[idx]!,
           this.axisLimitsMin[idx]!,
           this.axisLimitsMax[idx]!
         );
         idx++;
       }
     }
-    void this.solVec;
   }
 
   public step(input: FighterFcsStepInput): FighterFcsOutput {
@@ -525,8 +635,6 @@ export class FighterTvcFcs {
       }
     }
 
-    // 避免未使用 ISA_G0 告警
-    void ISA_G0;
     void this.alphaIntegral;
 
     this.output.deltaECmdRad = deltaE;

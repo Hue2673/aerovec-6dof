@@ -11,7 +11,7 @@ AeroVec-6DOF 的零 DOM 依赖纯 TypeScript 6-DOF 物理、环境、推进与�
 
 ## 阶段 1 至阶段 2d 模块说明
 
-- `src/math/`：预分配 `Vec3` / `Mat3` / `Quat` 原地运算、FRD/NED/Wind 变换、Hunt 区间缓存插值、`SeededPRNG` 与预分配工作区 RK4。
+- `src/math/`：预分配 `Vec3` / `Mat3` / `Quat` 原地运算、FRD/NED/Wind 变换、Hunt 区间缓存插值、32 位 Mulberry32 `SeededPRNG`（配缓存 Box-Muller 标准正态采样与 `getState`/`setState` 快照恢复；非 `xoshiro256**/splitmix64`）与预分配工作区 RK4。
 - `src/atmosphere/`：ISA 1976 标准大气（几何高度转位势高度 $H = R_e h / (R_e + h)$）、可配置重力模型与 MIL-F-8785C 连续 Dryden 成形滤波器。
 - `src/mass/`：多部件质量合成、平行轴定理、完整对称 $3 \times 3$ 惯量张量（含 $I_{xz}$）与空箱 $C^1$ 平滑质量流量截止。
 - `src/dynamics/`：6-DOF 刚体与 Thomson 变质量动力学核（含火箭射流阻尼、转子陀螺与加速反扭）以及连续/解析指数离散作动器。
@@ -22,3 +22,11 @@ AeroVec-6DOF 的零 DOM 依赖纯 TypeScript 6-DOF 物理、环境、推进与�
 - `src/tools/`：Newton/Levenberg-Marquardt 配平器（`Trimmer`）、有限差分线性化器（`Linearizer`）及 Francis 双步 QR 实矩阵特征值与单边 Jacobi SVD 奇异值/秩求解器（`DenseLinAlg`）。
 - `src/fixtures/nasa_tm218675/`：NASA/TM-2015-218675 6-DOF 外部基准夹具配置。
 - `src/fixtures/stevens_lewis/`：Stevens & Lewis F-16 独立外部基准夹具（SI 国际单位制，用于配平与模态特征值核验）。
+
+## 阶段 3 模块与子路径导出说明
+
+为保持 `phys-lock-v1` 对 `src/index.ts` 的只读锁定，阶段 3 模块通过 `package.json` 子路径导出提供给上层应用与测试：
+
+- `@aerovec/core/sensors`（`src/sensors/`）：偏心 IMU 与延迟队列传感器总线（`SensorBus`，含零分配 `sampleInPlace` 与 `exportSnapshot`/`importSnapshot`）及 `T0`/`T1`/`T2` 分级追踪传感器（`TrackerSensorModel`，含 `measureInPlace` 与状态快照）。
+- `@aerovec/core/fcs`（`src/fcs/`）：100Hz 战机矢量飞控（`FighterTvcFcs`，原地高斯消元零分配控制分配与 5 模式状态快照）、200Hz 验证弹三回路自驾（`ThreeLoopAutopilot`，基于 `(positionM - cgM) × forceAxis` 动态推导燃气舵极性）及多阶段教学制导律（`VehicleGuidance`）。
+- `@aerovec/core/world`（`src/world/`）：400Hz 多速率仿真世界（`SimulationWorld`，100Hz/200Hz 传感器闭环、精确滑轨离轨运动学、相对跑道平面 AGL 高度、1 Hz 完整世界状态 `exportSnapshot`/`importSnapshot`）与零分配步内三次 Hermite CPA 求解器（`solveCubicHermiteCPAInPlace`）。

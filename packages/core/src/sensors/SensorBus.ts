@@ -11,12 +11,18 @@
 
 import { ISA_G0 } from '../atmosphere/ISA1976.js';
 import { SeededPRNG } from '../math/prng.js';
-import { createVec3, vec3Cross, vec3Sub } from '../math/vec3.js';
+import { createVec3, vec3Sub } from '../math/vec3.js';
 
 export interface SensorMetadata {
   readonly isNoisy: boolean;
   readonly delaySec: number;
   readonly sampleTimeSec: number;
+}
+
+export interface MutableSensorMetadata {
+  isNoisy: boolean;
+  delaySec: number;
+  sampleTimeSec: number;
 }
 
 export interface SensorBusConfig {
@@ -71,6 +77,78 @@ export interface SensorSample {
   readonly quat: Float64Array;
   readonly posNedM: Float64Array;
   readonly velNedMS: Float64Array;
+}
+
+export interface MutableSensorSample {
+  readonly metadata: MutableSensorMetadata;
+  readonly imuAccelBodyMS2: Float64Array;
+  readonly accelCgBodyMS2: Float64Array;
+  readonly omegaBodyRadS: Float64Array;
+  airspeedMS: number;
+  alphaRad: number;
+  betaRad: number;
+  mach: number;
+  altitudeM: number;
+  dynamicPressurePa: number;
+  nzG: number;
+  imuNzG: number;
+  readonly quat: Float64Array;
+  readonly posNedM: Float64Array;
+  readonly velNedMS: Float64Array;
+}
+
+export function createSensorSample(): MutableSensorSample {
+  return {
+    metadata: {
+      isNoisy: false,
+      delaySec: 0,
+      sampleTimeSec: 0
+    },
+    imuAccelBodyMS2: createVec3(),
+    accelCgBodyMS2: createVec3(),
+    omegaBodyRadS: createVec3(),
+    airspeedMS: 0,
+    alphaRad: 0,
+    betaRad: 0,
+    mach: 0,
+    altitudeM: 0,
+    dynamicPressurePa: 0,
+    nzG: 1,
+    imuNzG: 1,
+    quat: new Float64Array([1, 0, 0, 0]),
+    posNedM: createVec3(),
+    velNedMS: createVec3()
+  };
+}
+
+export interface SensorBusBufferedRecordSnapshot {
+  readonly valid: boolean;
+  readonly timeSec: number;
+  readonly imuAccel: [number, number, number];
+  readonly cgAccel: [number, number, number];
+  readonly omega: [number, number, number];
+  readonly quat: [number, number, number, number];
+  readonly posNed: [number, number, number];
+  readonly velNed: [number, number, number];
+  readonly airspeedMS: number;
+  readonly alphaRad: number;
+  readonly betaRad: number;
+  readonly mach: number;
+  readonly altitudeM: number;
+  readonly dynamicPressurePa: number;
+  readonly nzG: number;
+  readonly imuNzG: number;
+}
+
+export interface SensorBusSnapshot {
+  readonly prng: {
+    readonly state: number;
+    readonly hasSpareGaussian: boolean;
+    readonly spareGaussian: number;
+  };
+  readonly ringHead: number;
+  readonly ringCount: number;
+  readonly ring: readonly SensorBusBufferedRecordSnapshot[];
 }
 
 /**
@@ -181,7 +259,7 @@ export class SensorBus {
   // 热路径预分配临时缓冲
   private readonly rArmTmp = createVec3();
   private readonly rawImuTmp = createVec3();
-  private readonly dummyCrossTmp = createVec3();
+  private readonly sampleScratch: MutableSensorSample = createSensorSample();
 
   constructor(config: SensorBusConfig) {
     this.imuPosStructM = createVec3(
@@ -204,12 +282,195 @@ export class SensorBus {
     }
   }
 
-  public sample(input: SensorBusInput): SensorSample {
+  public exportSnapshot(): SensorBusSnapshot {
+    const ringSnap: SensorBusBufferedRecordSnapshot[] = [];
+    for (let i = 0; i < this.ring.length; i++) {
+      const r = this.ring[i]!;
+      ringSnap.push({
+        valid: r.valid,
+        timeSec: r.timeSec,
+        imuAccel: [r.imuAccel[0]!, r.imuAccel[1]!, r.imuAccel[2]!],
+        cgAccel: [r.cgAccel[0]!, r.cgAccel[1]!, r.cgAccel[2]!],
+        omega: [r.omega[0]!, r.omega[1]!, r.omega[2]!],
+        quat: [r.quat[0]!, r.quat[1]!, r.quat[2]!, r.quat[3]!],
+        posNed: [r.posNed[0]!, r.posNed[1]!, r.posNed[2]!],
+        velNed: [r.velNed[0]!, r.velNed[1]!, r.velNed[2]!],
+        airspeedMS: r.airspeedMS,
+        alphaRad: r.alphaRad,
+        betaRad: r.betaRad,
+        mach: r.mach,
+        altitudeM: r.altitudeM,
+        dynamicPressurePa: r.dynamicPressurePa,
+        nzG: r.nzG,
+        imuNzG: r.imuNzG
+      });
+    }
+    return {
+      prng: this.prng.getState(),
+      ringHead: this.ringHead,
+      ringCount: this.ringCount,
+      ring: ringSnap
+    };
+  }
+
+  public importSnapshot(snapshot: SensorBusSnapshot): void {
+    if (snapshot.ring.length !== this.ring.length) {
+      throw new Error(
+        `SensorBus ring capacity mismatch: expected ${this.ring.length}, got ${snapshot.ring.length}`
+      );
+    }
+    this.prng.setState(snapshot.prng);
+    this.ringHead = snapshot.ringHead;
+    this.ringCount = snapshot.ringCount;
+    for (let i = 0; i < this.ring.length; i++) {
+      const dst = this.ring[i]!;
+      const src = snapshot.ring[i]!;
+      dst.valid = src.valid;
+      dst.timeSec = src.timeSec;
+      dst.imuAccel[0] = src.imuAccel[0];
+      dst.imuAccel[1] = src.imuAccel[1];
+      dst.imuAccel[2] = src.imuAccel[2];
+      dst.cgAccel[0] = src.cgAccel[0];
+      dst.cgAccel[1] = src.cgAccel[1];
+      dst.cgAccel[2] = src.cgAccel[2];
+      dst.omega[0] = src.omega[0];
+      dst.omega[1] = src.omega[1];
+      dst.omega[2] = src.omega[2];
+      dst.quat[0] = src.quat[0];
+      dst.quat[1] = src.quat[1];
+      dst.quat[2] = src.quat[2];
+      dst.quat[3] = src.quat[3];
+      dst.posNed[0] = src.posNed[0];
+      dst.posNed[1] = src.posNed[1];
+      dst.posNed[2] = src.posNed[2];
+      dst.velNed[0] = src.velNed[0];
+      dst.velNed[1] = src.velNed[1];
+      dst.velNed[2] = src.velNed[2];
+      dst.airspeedMS = src.airspeedMS;
+      dst.alphaRad = src.alphaRad;
+      dst.betaRad = src.betaRad;
+      dst.mach = src.mach;
+      dst.altitudeM = src.altitudeM;
+      dst.dynamicPressurePa = src.dynamicPressurePa;
+      dst.nzG = src.nzG;
+      dst.imuNzG = src.imuNzG;
+    }
+  }
+
+  private writeDelayedSampleFromRing(
+    sampleTimeSec: number,
+    latestSlot: BufferedRecord,
+    out: MutableSensorSample
+  ): SensorSample {
+    let chosen = latestSlot;
+    if (this.delaySec > 0 && this.ringCount > 1) {
+      const targetTime = sampleTimeSec - this.delaySec;
+      let bestDiff = Infinity;
+      for (let i = 0; i < this.ringCount; i++) {
+        const idx = (this.ringHead - 1 - i + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
+        const rec = this.ring[idx]!;
+        if (!rec.valid) continue;
+        if (rec.timeSec <= targetTime + 1e-12) {
+          chosen = rec;
+          break;
+        }
+        const diff = Math.abs(rec.timeSec - targetTime);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          chosen = rec;
+        }
+      }
+    }
+
+    out.metadata.isNoisy = this.noisy;
+    out.metadata.delaySec = this.delaySec;
+    out.metadata.sampleTimeSec = sampleTimeSec;
+    out.imuAccelBodyMS2[0] = chosen.imuAccel[0]!;
+    out.imuAccelBodyMS2[1] = chosen.imuAccel[1]!;
+    out.imuAccelBodyMS2[2] = chosen.imuAccel[2]!;
+    out.accelCgBodyMS2[0] = chosen.cgAccel[0]!;
+    out.accelCgBodyMS2[1] = chosen.cgAccel[1]!;
+    out.accelCgBodyMS2[2] = chosen.cgAccel[2]!;
+    out.omegaBodyRadS[0] = chosen.omega[0]!;
+    out.omegaBodyRadS[1] = chosen.omega[1]!;
+    out.omegaBodyRadS[2] = chosen.omega[2]!;
+    out.airspeedMS = chosen.airspeedMS;
+    out.alphaRad = chosen.alphaRad;
+    out.betaRad = chosen.betaRad;
+    out.mach = chosen.mach;
+    out.altitudeM = chosen.altitudeM;
+    out.dynamicPressurePa = chosen.dynamicPressurePa;
+    out.nzG = chosen.nzG;
+    out.imuNzG = chosen.imuNzG;
+    out.quat[0] = chosen.quat[0]!;
+    out.quat[1] = chosen.quat[1]!;
+    out.quat[2] = chosen.quat[2]!;
+    out.quat[3] = chosen.quat[3]!;
+    out.posNedM[0] = chosen.posNed[0]!;
+    out.posNedM[1] = chosen.posNed[1]!;
+    out.posNedM[2] = chosen.posNed[2]!;
+    out.velNedMS[0] = chosen.velNed[0]!;
+    out.velNedMS[1] = chosen.velNed[1]!;
+    out.velNedMS[2] = chosen.velNed[2]!;
+    return out;
+  }
+
+  /**
+   * 零堆分配只读刷新：从当前环形队列重建最近一次 sampleInPlace 对应的延迟样本并原地写入 out。
+   * 用于 importSnapshot 后立即同步外部 sensorSampleScratch（不推进 PRNG、不写入队列）。
+   */
+  public readLastSampleInPlace(out: MutableSensorSample = this.sampleScratch): boolean {
+    if (this.ringCount <= 0) {
+      out.metadata.isNoisy = this.noisy;
+      out.metadata.delaySec = this.delaySec;
+      out.metadata.sampleTimeSec = 0;
+      out.imuAccelBodyMS2[0] = 0;
+      out.imuAccelBodyMS2[1] = 0;
+      out.imuAccelBodyMS2[2] = 0;
+      out.accelCgBodyMS2[0] = 0;
+      out.accelCgBodyMS2[1] = 0;
+      out.accelCgBodyMS2[2] = 0;
+      out.omegaBodyRadS[0] = 0;
+      out.omegaBodyRadS[1] = 0;
+      out.omegaBodyRadS[2] = 0;
+      out.airspeedMS = 0;
+      out.alphaRad = 0;
+      out.betaRad = 0;
+      out.mach = 0;
+      out.altitudeM = 0;
+      out.dynamicPressurePa = 0;
+      out.nzG = 1;
+      out.imuNzG = 1;
+      out.quat[0] = 1;
+      out.quat[1] = 0;
+      out.quat[2] = 0;
+      out.quat[3] = 0;
+      out.posNedM[0] = 0;
+      out.posNedM[1] = 0;
+      out.posNedM[2] = 0;
+      out.velNedMS[0] = 0;
+      out.velNedMS[1] = 0;
+      out.velNedMS[2] = 0;
+      return false;
+    }
+    const latestIdx = (this.ringHead - 1 + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
+    const latest = this.ring[latestIdx]!;
+    if (!latest.valid) {
+      return false;
+    }
+    this.writeDelayedSampleFromRing(latest.timeSec, latest, out);
+    return true;
+  }
+
+  /**
+   * 零堆分配原地采样：将当前/延迟测量结果写入预分配缓冲区（默认写入内部缓冲）。
+   */
+  public sampleInPlace(
+    input: SensorBusInput,
+    out: MutableSensorSample = this.sampleScratch
+  ): SensorSample {
     // 1. 相对质心杆臂 r_imu = p_imu_struct - r_cg
     vec3Sub(this.rArmTmp, this.imuPosStructM, input.cgM);
-    // 避免未使用导入告警
-    void vec3Cross;
-    void this.dummyCrossTmp;
 
     computeEccentricImuAcceleration(
       input.accelCgBodyMS2,
@@ -270,46 +531,10 @@ export class SensorBus {
     slot.velNed.set(input.velNedMS);
 
     // 3. 按 delaySec 从环形队列选取最接近 (timeSec - delaySec) 的已延迟样本
-    let chosen = slot;
-    if (this.delaySec > 0 && this.ringCount > 1) {
-      const targetTime = input.timeSec - this.delaySec;
-      let bestDiff = Infinity;
-      for (let i = 0; i < this.ringCount; i++) {
-        const idx = (this.ringHead - 1 - i + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
-        const rec = this.ring[idx]!;
-        if (!rec.valid) continue;
-        if (rec.timeSec <= targetTime + 1e-12) {
-          chosen = rec;
-          break;
-        }
-        const diff = Math.abs(rec.timeSec - targetTime);
-        if (diff < bestDiff) {
-          bestDiff = diff;
-          chosen = rec;
-        }
-      }
-    }
+    return this.writeDelayedSampleFromRing(input.timeSec, slot, out);
+  }
 
-    return {
-      metadata: {
-        isNoisy: this.noisy,
-        delaySec: this.delaySec,
-        sampleTimeSec: input.timeSec
-      },
-      imuAccelBodyMS2: new Float64Array(chosen.imuAccel),
-      accelCgBodyMS2: new Float64Array(chosen.cgAccel),
-      omegaBodyRadS: new Float64Array(chosen.omega),
-      airspeedMS: chosen.airspeedMS,
-      alphaRad: chosen.alphaRad,
-      betaRad: chosen.betaRad,
-      mach: chosen.mach,
-      altitudeM: chosen.altitudeM,
-      dynamicPressurePa: chosen.dynamicPressurePa,
-      nzG: chosen.nzG,
-      imuNzG: chosen.imuNzG,
-      quat: new Float64Array(chosen.quat),
-      posNedM: new Float64Array(chosen.posNed),
-      velNedMS: new Float64Array(chosen.velNed)
-    };
+  public sample(input: SensorBusInput): SensorSample {
+    return this.sampleInPlace(input, createSensorSample());
   }
 }

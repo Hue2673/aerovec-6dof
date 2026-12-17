@@ -46,6 +46,44 @@ export interface TrackerMeasurement {
   readonly sampleTimeSec: number;
 }
 
+export interface MutableTrackerMeasurement {
+  locked: boolean;
+  fidelityTier: TrackerFidelityTier;
+  rangeM: number;
+  losAngleRad: number;
+  readonly losUnitNed: Float64Array;
+  readonly losRateNed: Float64Array;
+  closingSpeedMS: number;
+  tGoSec: number;
+  blinded: boolean;
+  gimbalSaturated: boolean;
+  sampleTimeSec: number;
+}
+
+export function createTrackerMeasurement(
+  fidelityTier: TrackerFidelityTier = 'T0'
+): MutableTrackerMeasurement {
+  return {
+    locked: false,
+    fidelityTier,
+    rangeM: 0,
+    losAngleRad: 0,
+    losUnitNed: createVec3(),
+    losRateNed: createVec3(),
+    closingSpeedMS: 0,
+    tGoSec: 999.0,
+    blinded: false,
+    gimbalSaturated: false,
+    sampleTimeSec: 0
+  };
+}
+
+export interface TrackerSensorSnapshot {
+  readonly lastLosRateNed: [number, number, number];
+  readonly hasPreviousLock: boolean;
+  readonly lastSampleTimeSec: number;
+}
+
 export class TrackerSensorModel {
   public readonly config: TrackerSensorConfig;
 
@@ -55,11 +93,13 @@ export class TrackerSensorModel {
   private readonly losBodyTmp = createVec3();
   private readonly trueLosRateTmp = createVec3();
   private readonly lastLosRateNed = createVec3();
+  private readonly measScratch: MutableTrackerMeasurement;
   private hasPreviousLock = false;
   private lastSampleTimeSec = -1;
 
   constructor(config: TrackerSensorConfig) {
     this.config = config;
+    this.measScratch = createTrackerMeasurement(config.fidelityTier);
   }
 
   public reset(): void {
@@ -68,14 +108,38 @@ export class TrackerSensorModel {
     this.lastSampleTimeSec = -1;
   }
 
-  public measure(
+  public exportSnapshot(): TrackerSensorSnapshot {
+    return {
+      lastLosRateNed: [
+        this.lastLosRateNed[0]!,
+        this.lastLosRateNed[1]!,
+        this.lastLosRateNed[2]!
+      ],
+      hasPreviousLock: this.hasPreviousLock,
+      lastSampleTimeSec: this.lastSampleTimeSec
+    };
+  }
+
+  public importSnapshot(snapshot: TrackerSensorSnapshot): void {
+    this.lastLosRateNed[0] = snapshot.lastLosRateNed[0];
+    this.lastLosRateNed[1] = snapshot.lastLosRateNed[1];
+    this.lastLosRateNed[2] = snapshot.lastLosRateNed[2];
+    this.hasPreviousLock = snapshot.hasPreviousLock;
+    this.lastSampleTimeSec = snapshot.lastSampleTimeSec;
+  }
+
+  /**
+   * 零堆分配原地追踪测量：结果写入 out（默认内部预分配缓冲）。
+   */
+  public measureInPlace(
     selfPosNedM: Float64Array,
     selfVelNedMS: Float64Array,
     selfQuat: Float64Array,
     targetPosNedM: Float64Array,
     targetVelNedMS: Float64Array,
     timeSec: number,
-    prng: SeededPRNG
+    prng: SeededPRNG,
+    out: MutableTrackerMeasurement = this.measScratch
   ): TrackerMeasurement {
     const cfg = this.config;
 
@@ -109,31 +173,37 @@ export class TrackerSensorModel {
     this.trueLosRateTmp[1] = this.trueLosRateTmp[1]! * invR2;
     this.trueLosRateTmp[2] = this.trueLosRateTmp[2]! * invR2;
 
-    const outLosUnit = new Float64Array(this.losUnitTmp);
-    const outLosRate = new Float64Array(this.trueLosRateTmp);
+    const outLosUnit = out.losUnitNed;
+    const outLosRate = out.losRateNed;
+    outLosUnit[0] = this.losUnitTmp[0]!;
+    outLosUnit[1] = this.losUnitTmp[1]!;
+    outLosUnit[2] = this.losUnitTmp[2]!;
+    outLosRate[0] = this.trueLosRateTmp[0]!;
+    outLosRate[1] = this.trueLosRateTmp[1]!;
+    outLosRate[2] = this.trueLosRateTmp[2]!;
 
     const locked = !gimbalSaturated && !outOfRange && !blinded;
+
+    out.fidelityTier = cfg.fidelityTier;
+    out.rangeM = rangeM;
+    out.losAngleRad = losAngleRad;
+    out.closingSpeedMS = closingSpeedMS;
+    out.tGoSec = tGoSec;
+    out.sampleTimeSec = timeSec;
 
     if (!locked) {
       if (blinded && this.hasPreviousLock) {
         // 近距盲区保持末次有效跟踪速率（惯性记忆）
-        outLosRate.set(this.lastLosRateNed);
+        outLosRate[0] = this.lastLosRateNed[0]!;
+        outLosRate[1] = this.lastLosRateNed[1]!;
+        outLosRate[2] = this.lastLosRateNed[2]!;
       } else {
         vec3Zero(outLosRate);
       }
-      return {
-        locked,
-        fidelityTier: cfg.fidelityTier,
-        rangeM,
-        losAngleRad,
-        losUnitNed: outLosUnit,
-        losRateNed: outLosRate,
-        closingSpeedMS,
-        tGoSec,
-        blinded,
-        gimbalSaturated,
-        sampleTimeSec: timeSec
-      };
+      out.locked = false;
+      out.blinded = blinded;
+      out.gimbalSaturated = gimbalSaturated;
+      return out;
     }
 
     if (cfg.fidelityTier === 'T1' || cfg.fidelityTier === 'T2') {
@@ -169,22 +239,36 @@ export class TrackerSensorModel {
       }
     }
 
-    this.lastLosRateNed.set(outLosRate);
+    this.lastLosRateNed[0] = outLosRate[0]!;
+    this.lastLosRateNed[1] = outLosRate[1]!;
+    this.lastLosRateNed[2] = outLosRate[2]!;
     this.hasPreviousLock = true;
     this.lastSampleTimeSec = timeSec;
 
-    return {
-      locked: true,
-      fidelityTier: cfg.fidelityTier,
-      rangeM,
-      losAngleRad,
-      losUnitNed: outLosUnit,
-      losRateNed: outLosRate,
-      closingSpeedMS,
-      tGoSec,
-      blinded: false,
-      gimbalSaturated: false,
-      sampleTimeSec: timeSec
-    };
+    out.locked = true;
+    out.blinded = false;
+    out.gimbalSaturated = false;
+    return out;
+  }
+
+  public measure(
+    selfPosNedM: Float64Array,
+    selfVelNedMS: Float64Array,
+    selfQuat: Float64Array,
+    targetPosNedM: Float64Array,
+    targetVelNedMS: Float64Array,
+    timeSec: number,
+    prng: SeededPRNG
+  ): TrackerMeasurement {
+    return this.measureInPlace(
+      selfPosNedM,
+      selfVelNedMS,
+      selfQuat,
+      targetPosNedM,
+      targetVelNedMS,
+      timeSec,
+      prng,
+      createTrackerMeasurement(this.config.fidelityTier)
+    );
   }
 }

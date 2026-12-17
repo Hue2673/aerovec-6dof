@@ -40,6 +40,19 @@ export interface VehicleGuidanceInput {
   readonly targetAccelEstNedMS2?: Float64Array;
 }
 
+export interface MutableVehicleAutopilotAccelCommand {
+  normalAccelCmdMS2: number;
+  lateralAccelCmdMS2: number;
+  rollRateCmdRadS: number;
+}
+
+export interface VehicleGuidanceSnapshot {
+  readonly frozen: boolean;
+  readonly lastNormalCmdMS2: number;
+  readonly lastLateralCmdMS2: number;
+  readonly output: VehicleAutopilotAccelCommand;
+}
+
 const DEG2RAD = Math.PI / 180;
 
 export class VehicleGuidance {
@@ -53,13 +66,19 @@ export class VehicleGuidance {
   private lastNormalCmdMS2 = 0;
   private lastLateralCmdMS2 = 0;
 
-  // 预分配临时向量
+  // 预分配临时向量与输出缓冲（热路径零堆分配）
   private readonly aCmdNedTmp = createVec3();
   private readonly aCmdBodyTmp = createVec3();
   private readonly velDirNedTmp = createVec3();
   private readonly losCrossVelTmp = createVec3();
   private readonly aGravNedTmp = createVec3(0, 0, G0);
   private readonly targetAccelPerpTmp = createVec3();
+
+  public readonly output: MutableVehicleAutopilotAccelCommand = {
+    normalAccelCmdMS2: 0,
+    lateralAccelCmdMS2: 0,
+    rollRateCmdRadS: 0
+  };
 
   constructor(config: VehicleGuidanceConfig) {
     this.config = config;
@@ -73,16 +92,46 @@ export class VehicleGuidance {
     this.frozen = false;
     this.lastNormalCmdMS2 = 0;
     this.lastLateralCmdMS2 = 0;
+    this.output.normalAccelCmdMS2 = 0;
+    this.output.lateralAccelCmdMS2 = 0;
+    this.output.rollRateCmdRadS = 0;
   }
 
-  public compute(input: VehicleGuidanceInput): VehicleAutopilotAccelCommand {
+  public exportSnapshot(): VehicleGuidanceSnapshot {
+    return {
+      frozen: this.frozen,
+      lastNormalCmdMS2: this.lastNormalCmdMS2,
+      lastLateralCmdMS2: this.lastLateralCmdMS2,
+      output: {
+        normalAccelCmdMS2: this.output.normalAccelCmdMS2,
+        lateralAccelCmdMS2: this.output.lateralAccelCmdMS2,
+        rollRateCmdRadS: this.output.rollRateCmdRadS
+      }
+    };
+  }
+
+  public importSnapshot(snapshot: VehicleGuidanceSnapshot): void {
+    this.frozen = snapshot.frozen;
+    this.lastNormalCmdMS2 = snapshot.lastNormalCmdMS2;
+    this.lastLateralCmdMS2 = snapshot.lastLateralCmdMS2;
+    this.output.normalAccelCmdMS2 = snapshot.output.normalAccelCmdMS2;
+    this.output.lateralAccelCmdMS2 = snapshot.output.lateralAccelCmdMS2;
+    this.output.rollRateCmdRadS = snapshot.output.rollRateCmdRadS;
+  }
+
+  /**
+   * 零堆分配原地制导计算（写入 out，默认写入 this.output）。
+   */
+  public computeInPlace(
+    input: VehicleGuidanceInput,
+    out: MutableVehicleAutopilotAccelCommand = this.output
+  ): VehicleAutopilotAccelCommand {
     // 1. 发射初始安全制导禁用期内：保持零横向机动（仅补偿轻微重力或零指令稳定离开载机）
     if (!input.guidanceActive) {
-      return {
-        normalAccelCmdMS2: 0,
-        lateralAccelCmdMS2: 0,
-        rollRateCmdRadS: 0
-      };
+      out.normalAccelCmdMS2 = 0;
+      out.lateralAccelCmdMS2 = 0;
+      out.rollRateCmdRadS = 0;
+      return out;
     }
 
     const { tracker } = input;
@@ -90,21 +139,19 @@ export class VehicleGuidance {
     // 2. 末段 t_go 冻结或近距盲区：保持最后一次有效指令，防止 1/R^2 奇点发散
     if (this.frozen || tracker.blinded || (tracker.locked && tracker.tGoSec < this.tGoFreezeSec)) {
       this.frozen = true;
-      return {
-        normalAccelCmdMS2: this.lastNormalCmdMS2,
-        lateralAccelCmdMS2: this.lastLateralCmdMS2,
-        rollRateCmdRadS: 0
-      };
+      out.normalAccelCmdMS2 = this.lastNormalCmdMS2;
+      out.lateralAccelCmdMS2 = this.lastLateralCmdMS2;
+      out.rollRateCmdRadS = 0;
+      return out;
     }
 
     if (!tracker.locked) {
       // 暂未锁定时维持微弱 1G 平飞重力补偿
       quatRotateNedToBody(this.aCmdBodyTmp, input.selfQuat, this.aGravNedTmp);
-      return {
-        normalAccelCmdMS2: -this.aCmdBodyTmp[2]!,
-        lateralAccelCmdMS2: -this.aCmdBodyTmp[1]!,
-        rollRateCmdRadS: 0
-      };
+      out.normalAccelCmdMS2 = -this.aCmdBodyTmp[2]!;
+      out.lateralAccelCmdMS2 = -this.aCmdBodyTmp[1]!;
+      out.rollRateCmdRadS = 0;
+      return out;
     }
 
     const speed = Math.max(vec3Norm(input.selfVelNedMS), 1.0);
@@ -172,10 +219,13 @@ export class VehicleGuidance {
     this.lastLateralCmdMS2 = ayCmd;
     this.lastNormalCmdMS2 = azCmd;
 
-    return {
-      normalAccelCmdMS2: azCmd,
-      lateralAccelCmdMS2: ayCmd,
-      rollRateCmdRadS: 0
-    };
+    out.normalAccelCmdMS2 = azCmd;
+    out.lateralAccelCmdMS2 = ayCmd;
+    out.rollRateCmdRadS = 0;
+    return out;
+  }
+
+  public compute(input: VehicleGuidanceInput): VehicleAutopilotAccelCommand {
+    return this.computeInPlace(input, this.output);
   }
 }

@@ -34,6 +34,8 @@ export interface ThreeLoopAutopilotStepInput {
   readonly massKg: number;
   readonly inertiaDiagKgM2: Float64Array;
   readonly cgXM: number;
+  /** 可选完整瞬时质心坐标 [x_cg, y_cg, z_cg] (m)，省略时按 [cgXM, 0, 0] 处理 */
+  readonly cgM?: Float64Array;
   /** 当前固体火箭有效推力 T(h) (N)，熄火时为 0 */
   readonly rocketThrustN: number;
 }
@@ -44,6 +46,20 @@ export interface ThreeLoopAutopilotOutput {
   deltaACmdRad: number;
   /** 燃气舵偏转指令数组（按引擎资产 vanes 顺序，无燃气舵为空数组） */
   readonly jetVaneCmdsRad: Float64Array;
+}
+
+export interface ThreeLoopAutopilotSnapshot {
+  readonly pitchInt: number;
+  readonly yawInt: number;
+  readonly filteredAnMS2: number;
+  readonly filteredAyMS2: number;
+  readonly filterInitialized: boolean;
+  readonly output: {
+    readonly deltaECmdRad: number;
+    readonly deltaRCmdRad: number;
+    readonly deltaACmdRad: number;
+    readonly jetVaneCmdsRad: readonly number[];
+  };
 }
 
 export interface ThreeLoopAutopilotConfig {
@@ -70,6 +86,17 @@ export class ThreeLoopAutopilot {
   private filteredAyMS2 = 0;
   private filterInitialized = false;
 
+  // 热路径预分配工作区（零堆分配）
+  private readonly finWingSpec: {
+    readonly aspectRatio: number;
+    readonly halfChordSweepRad: number;
+    readonly thicknessRatio: number;
+    readonly cd0Subsonic: number;
+    readonly waveDragPeak: number;
+    readonly oswaldE: number;
+  };
+  private readonly channelScratch = { uPos: 0, nextInt: 0 };
+
   public readonly output: ThreeLoopAutopilotOutput;
 
   constructor(config: ThreeLoopAutopilotConfig) {
@@ -77,6 +104,16 @@ export class ThreeLoopAutopilot {
     this.engineAsset = config.engineAsset;
     this.targetBandwidthRadS = config.targetBandwidthRadS ?? 11.0;
     this.innerDampingRatio = config.innerDampingRatio ?? 0.85;
+
+    const fin = config.vehicle.slenderBodyAero.finSet;
+    this.finWingSpec = {
+      aspectRatio: fin.aspectRatio,
+      halfChordSweepRad: fin.halfChordSweepRad,
+      thicknessRatio: 0.04,
+      cd0Subsonic: 0.01,
+      waveDragPeak: 0.02,
+      oswaldE: 0.8
+    };
 
     const vaneCount = config.engineAsset?.jetVanes?.vanes.length ?? 0;
     this.output = {
@@ -99,8 +136,43 @@ export class ThreeLoopAutopilot {
     this.output.jetVaneCmdsRad.fill(0);
   }
 
+  public exportSnapshot(): ThreeLoopAutopilotSnapshot {
+    return {
+      pitchInt: this.pitchInt,
+      yawInt: this.yawInt,
+      filteredAnMS2: this.filteredAnMS2,
+      filteredAyMS2: this.filteredAyMS2,
+      filterInitialized: this.filterInitialized,
+      output: {
+        deltaECmdRad: this.output.deltaECmdRad,
+        deltaRCmdRad: this.output.deltaRCmdRad,
+        deltaACmdRad: this.output.deltaACmdRad,
+        jetVaneCmdsRad: Array.from(this.output.jetVaneCmdsRad)
+      }
+    };
+  }
+
+  public importSnapshot(snapshot: ThreeLoopAutopilotSnapshot): void {
+    this.pitchInt = snapshot.pitchInt;
+    this.yawInt = snapshot.yawInt;
+    this.filteredAnMS2 = snapshot.filteredAnMS2;
+    this.filteredAyMS2 = snapshot.filteredAyMS2;
+    this.filterInitialized = snapshot.filterInitialized;
+    this.output.deltaECmdRad = snapshot.output.deltaECmdRad;
+    this.output.deltaRCmdRad = snapshot.output.deltaRCmdRad;
+    this.output.deltaACmdRad = snapshot.output.deltaACmdRad;
+    if (snapshot.output.jetVaneCmdsRad.length !== this.output.jetVaneCmdsRad.length) {
+      throw new Error(
+        `ThreeLoopAutopilot jet vane count mismatch: expected ${this.output.jetVaneCmdsRad.length}, got ${snapshot.output.jetVaneCmdsRad.length}`
+      );
+    }
+    for (let i = 0; i < this.output.jetVaneCmdsRad.length; i++) {
+      this.output.jetVaneCmdsRad[i] = snapshot.output.jetVaneCmdsRad[i]!;
+    }
+  }
+
   /**
-   * 单通道（俯仰或偏航）在线极点配置三回路离散求解。
+   * 单通道（俯仰或偏航）在线极点配置三回路离散求解（结果原地写入 this.channelScratch，零堆分配）。
    * 约定：aCmdPos > 0 对应正向机动加速度，ratePos > 0 对应同向角速率，
    * uPos > 0 对应产生正向角加速度 (+M_u * uPos) 的等效正舵偏（俯仰即 -deltaE，偏航即 -deltaR）。
    */
@@ -116,9 +188,11 @@ export class ThreeLoopAutopilot {
     uMaxRad: number,
     dtSec: number,
     curInt: number
-  ): { uPos: number; nextInt: number } {
+  ): void {
     if (mCtrl < 1.0) {
-      return { uPos: 0, nextInt: curInt * 0.95 };
+      this.channelScratch.uPos = 0;
+      this.channelScratch.nextInt = curInt * 0.95;
+      return;
     }
 
     // 1. 弹体固有频率与内环合成阻尼（提升至目标临界/过阻尼）
@@ -150,7 +224,6 @@ export class ThreeLoopAutopilot {
     // 试算控制输出以判断抗饱和
     const trialInt = curInt + omegaI * intErr * dtSec;
     const rawU = kr * (trialInt - ratePos);
-    const clampedU = clampValue(rawU, -uMaxRad, uMaxRad);
 
     let nextInt = trialInt;
     const saturatedHigh = rawU > uMaxRad && intErr > 0;
@@ -161,8 +234,8 @@ export class ThreeLoopAutopilot {
     const maxInt = uMaxRad / Math.max(kr, 1e-4) + 3.0;
     nextInt = clampValue(nextInt, -maxInt, maxInt);
 
-    const finalU = clampValue(kr * (nextInt - ratePos), -uMaxRad, uMaxRad);
-    return { uPos: finalU, nextInt };
+    this.channelScratch.uPos = clampValue(kr * (nextInt - ratePos), -uMaxRad, uMaxRad);
+    this.channelScratch.nextInt = nextInt;
   }
 
   public step(input: ThreeLoopAutopilotStepInput): ThreeLoopAutopilotOutput {
@@ -177,16 +250,12 @@ export class ThreeLoopAutopilot {
     const Izz = Math.max(input.inertiaDiagKgM2[2]!, 1);
     const refS = aero.refAreaM2;
     const refD = this.vehicle.refGeometry.d ?? this.vehicle.refGeometry.cbar;
+    const cgX = input.cgM ? input.cgM[0]! : input.cgXM;
+    const cgY = input.cgM ? input.cgM[1]! : 0;
+    const cgZ = input.cgM ? input.cgM[2]! : 0;
 
     // 1. 在线估算瞬时弹体气动导数 (Z_alpha, M_alpha, M_q, M_delta_aero)
-    const wingSlope = compute3DWingLiftSlope(input.mach, {
-      aspectRatio: fin.aspectRatio,
-      halfChordSweepRad: fin.halfChordSweepRad,
-      thicknessRatio: 0.04,
-      cd0Subsonic: 0.01,
-      waveDragPeak: 0.02,
-      oswaldE: 0.8
-    });
+    const wingSlope = compute3DWingLiftSlope(input.mach, this.finWingSpec);
     const areaScale = fin.exposedAreaM2 / refS;
     const nielsenBW = fin.kWingOnBody + fin.kBodyOnWing;
 
@@ -196,8 +265,8 @@ export class ThreeLoopAutopilot {
 
     const cnDeltaFin = wingSlope * areaScale * fin.kControlTotal * fin.finControlAreaRatio;
 
-    const armBody = aero.bodyCpFromRefM - input.cgXM;
-    const armFin = fin.cpFromRefM - input.cgXM; // < 0 (尾翼在质心后)
+    const armBody = aero.bodyCpFromRefM - cgX;
+    const armFin = fin.cpFromRefM - cgX; // < 0 (尾翼在质心后)
 
     // 法向力导数 Z_alpha > 0 (m/(s^2*rad))
     const zAlpha = (qbar * refS * cnAlphaTotal) / m;
@@ -216,20 +285,30 @@ export class ThreeLoopAutopilot {
     const mAeroCtrlY = (qbar * refS * (-armFin) * cnDeltaFin) / Iyy;
     const mAeroCtrlZ = (qbar * refS * (-armFin) * cnDeltaFin) / Izz;
 
-    // 2. 若装有燃气舵且火箭正在燃烧，累加燃气舵俯仰/偏航力矩效能（熄火瞬间 thrustN === 0 自动清零！）
+    // 2. 若装有燃气舵且火箭正在燃烧，按真实 (positionM - cgM) × forceAxis 累加力矩效能（熄火瞬间 thrustN === 0 自动清零）
     let mVaneCtrlY = 0;
     let mVaneCtrlZ = 0;
     const jvCfg = this.engineAsset?.jetVanes;
     if (jvCfg && input.rocketThrustN > 10 && jvCfg.vanes.length >= 4) {
-      // 十字布局：2 片俯仰舵 + 2 片偏航舵（按各片实际 positionM 与 liftGainK 累加）
       for (let i = 0; i < jvCfg.vanes.length; i++) {
         const v = jvCfg.vanes[i]!;
-        const armX = Math.abs(v.positionM[0] - input.cgXM);
+        const fNorm = Math.hypot(v.forceAxis[0], v.forceAxis[1], v.forceAxis[2]);
+        if (fNorm <= 1e-12) continue;
+        const invF = 1 / fNorm;
+        const fx = v.forceAxis[0] * invF;
+        const fy = v.forceAxis[1] * invF;
+        const fz = v.forceAxis[2] * invF;
+        const rx = v.positionM[0] - cgX;
+        const ry = v.positionM[1] - cgY;
+        const rz = v.positionM[2] - cgZ;
+        const myUnit = rz * fx - rx * fz;
+        const mzUnit = rx * fy - ry * fx;
         const fPerRad = v.liftGainK * input.rocketThrustN;
-        if (Math.abs(v.forceAxis[2]) > 0.5) {
-          mVaneCtrlY += (armX * fPerRad) / Iyy;
-        } else if (Math.abs(v.forceAxis[1]) > 0.5) {
-          mVaneCtrlZ += (armX * fPerRad) / Izz;
+        if (Math.abs(myUnit) > 1e-6) {
+          mVaneCtrlY += (Math.abs(myUnit) * fPerRad) / Iyy;
+        }
+        if (Math.abs(mzUnit) > 1e-6) {
+          mVaneCtrlZ += (Math.abs(mzUnit) * fPerRad) / Izz;
         }
       }
     }
@@ -260,7 +339,7 @@ export class ThreeLoopAutopilot {
     );
 
     // 俯仰通道三回路求解（a_n = -a_z > 0 向上，uPitch = -deltaE）
-    const pitchRes = this.solveChannel(
+    this.solveChannel(
       -input.command.normalAccelCmdMS2,
       this.filteredAnMS2,
       input.omegaBodyRadS[1]!,
@@ -273,15 +352,15 @@ export class ThreeLoopAutopilot {
       dt,
       this.pitchInt
     );
-    this.pitchInt = pitchRes.nextInt;
+    this.pitchInt = this.channelScratch.nextInt;
     const deltaE = clampValue(
-      -pitchRes.uPos,
+      -this.channelScratch.uPos,
       this.vehicle.finActuators.pitch.minPos,
       this.vehicle.finActuators.pitch.maxPos
     );
 
     // 偏航通道三回路求解（a_y > 0 向右，uYaw = -deltaR）
-    const yawRes = this.solveChannel(
+    this.solveChannel(
       input.command.lateralAccelCmdMS2,
       this.filteredAyMS2,
       input.omegaBodyRadS[2]!,
@@ -294,9 +373,9 @@ export class ThreeLoopAutopilot {
       dt,
       this.yawInt
     );
-    this.yawInt = yawRes.nextInt;
+    this.yawInt = this.channelScratch.nextInt;
     const deltaR = clampValue(
-      -yawRes.uPos,
+      -this.channelScratch.uPos,
       this.vehicle.finActuators.yaw.minPos,
       this.vehicle.finActuators.yaw.maxPos
     );
@@ -315,21 +394,43 @@ export class ThreeLoopAutopilot {
     this.output.deltaRCmdRad = deltaR;
     this.output.deltaACmdRad = deltaA;
 
-    // 4. 燃气舵协同混控（仅在有推力时偏转，熄火时主动归零避免无谓阻挡）
+    // 4. 燃气舵协同混控：按真实 (positionM - cgM) × forceAxis 极性动态推导俯仰、偏航与差动滚转符号
+    //    期望力矩符号约定：uPitch = -deltaE (+My 抬头), uYaw = -deltaR (+Mz 右偏), uRoll = +deltaA (+Mx 右滚)
     const vaneOut = this.output.jetVaneCmdsRad;
     if (jvCfg && vaneOut.length > 0) {
       if (input.rocketThrustN > 10) {
+        const uPitchDesired = -deltaE;
+        const uYawDesired = -deltaR;
+        const uRollDesired = deltaA;
         for (let i = 0; i < jvCfg.vanes.length; i++) {
           const v = jvCfg.vanes[i]!;
+          const fNorm = Math.hypot(v.forceAxis[0], v.forceAxis[1], v.forceAxis[2]);
+          if (fNorm <= 1e-12) {
+            vaneOut[i] = 0;
+            continue;
+          }
+          const invF = 1 / fNorm;
+          const fx = v.forceAxis[0] * invF;
+          const fy = v.forceAxis[1] * invF;
+          const fz = v.forceAxis[2] * invF;
+          const rx = v.positionM[0] - cgX;
+          const ry = v.positionM[1] - cgY;
+          const rz = v.positionM[2] - cgZ;
+
+          // 单位正向舵偏产生的三轴力矩方向：m = r × forceAxis
+          const mxUnit = ry * fz - rz * fy;
+          const myUnit = rz * fx - rx * fz;
+          const mzUnit = rx * fy - ry * fx;
+
           let cmd = 0;
-          if (Math.abs(v.forceAxis[2]) > 0.5) {
-            // 俯仰燃气舵（左右片）：正偏转产生 +Z 向下力 -> 绕质心正抬头力矩 -> 与 -deltaE 同向
-            const rollSign = v.positionM[1] >= 0 ? 1 : -1;
-            cmd = -deltaE + 0.5 * rollSign * deltaA;
-          } else if (Math.abs(v.forceAxis[1]) > 0.5) {
-            // 偏航燃气舵（上下片）：正偏转产生 +Y 向右力 -> 绕质心负左偏力矩 -> 与 +deltaR 同向
-            const rollSign = v.positionM[2] <= 0 ? 1 : -1;
-            cmd = deltaR + 0.5 * rollSign * deltaA;
+          if (Math.abs(myUnit) > 1e-6) {
+            cmd += Math.sign(myUnit) * uPitchDesired;
+          }
+          if (Math.abs(mzUnit) > 1e-6) {
+            cmd += Math.sign(mzUnit) * uYawDesired;
+          }
+          if (Math.abs(mxUnit) > 1e-6) {
+            cmd += 0.5 * Math.sign(mxUnit) * uRollDesired;
           }
           vaneOut[i] = clampValue(cmd, v.actuator.minPos, v.actuator.maxPos);
         }
