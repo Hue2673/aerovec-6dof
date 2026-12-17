@@ -58,6 +58,8 @@ import {
 } from '../dynamics/SixDofBody.js';
 import {
   FighterTvcFcs,
+  type FighterFcsMode,
+  type FighterFcsOutput,
   type FighterFcsStepInput,
   type FighterPilotCommand,
   type FighterTvcFcsSnapshot
@@ -191,12 +193,97 @@ export interface AddFighterOptions {
   readonly initialHeadingRad?: number;
   readonly initialAlphaRad?: number;
   readonly initialOmegaBodyRadS?: readonly [number, number, number];
+  /** 可选初始油门 [0, 1]（不自动配平时生效） */
+  readonly initialThrottle?: number;
+  /** 可选初始起落架收放状态（默认 true） */
+  readonly initialGearDeployed?: boolean;
   /** 是否使用 LM 自动求解平飞初始配平 */
   readonly autoTrim?: boolean;
   /** 是否启用 100Hz 离散矢量飞控 */
   readonly enableFcs?: boolean;
   /** 可选机载传感器总线配置（默认无噪零延迟） */
   readonly sensor?: WorldSensorOptions;
+}
+
+export type FighterCustomFcsHook = (
+  input: FighterFcsStepInput,
+  baseline: FighterFcsOutput,
+  out: FighterFcsOutput
+) => void;
+
+export interface FighterRuntimeView {
+  readonly id: string;
+  readonly timeSec: number;
+  readonly stepCount: number;
+  readonly posNedM: Float64Array;
+  readonly velNedMS: Float64Array;
+  readonly quat: Float64Array;
+  readonly omegaBodyRadS: Float64Array;
+  readonly airspeedMS: number;
+  readonly mach: number;
+  readonly altitudeM: number;
+  readonly altitudeAglM: number;
+  readonly alphaRad: number;
+  readonly betaRad: number;
+  readonly dynamicPressurePa: number;
+  readonly nzG: number;
+  readonly massKg: number;
+  readonly fuelMassKg: number;
+  readonly fuelMaxKg: number;
+  readonly activeFidelity: FidelityTag;
+  readonly deltaERad: number;
+  readonly deltaARad: number;
+  readonly deltaRRad: number;
+  readonly throttle: number;
+  readonly pilotMode: FighterFcsMode;
+  readonly nozzleDeflectionsRad: Float64Array;
+  readonly nozzleAxisCount: number;
+  readonly engineCount: number;
+  readonly afterburnerLitMask: number;
+  readonly spoolMean: number;
+  readonly totalGrossThrustN: number;
+  readonly gearDeployed: boolean;
+  readonly gearContactCount: number;
+  readonly storesAttachedMask: number;
+  readonly ledger: AeroTelemetryLedger;
+}
+
+export interface VehicleRuntimeView {
+  readonly id: string;
+  readonly timeSec: number;
+  readonly stepCount: number;
+  readonly mounted: boolean;
+  readonly onRail: boolean;
+  readonly posNedM: Float64Array;
+  readonly velNedMS: Float64Array;
+  readonly quat: Float64Array;
+  readonly omegaBodyRadS: Float64Array;
+  readonly speedMS: number;
+  readonly mach: number;
+  readonly altitudeM: number;
+  readonly alphaRad: number;
+  readonly betaRad: number;
+  readonly dynamicPressurePa: number;
+  readonly normalAccelG: number;
+  readonly lateralAccelG: number;
+  readonly motorBurning: boolean;
+  readonly backPressureDeltaN: number;
+  readonly jetVaneForceNormN: number;
+  readonly timeSinceLaunchSec: number;
+  readonly guidanceActive: boolean;
+  readonly cpaReached: boolean;
+  readonly bestCpaDistanceM: number;
+  readonly rangeToTargetM: number;
+  readonly massKg: number;
+  readonly finDeltaERad: number;
+  readonly finDeltaRRad: number;
+  readonly finDeltaARad: number;
+}
+
+export interface TargetRuntimeView {
+  readonly id: string;
+  readonly posNedM: Float64Array;
+  readonly velNedMS: Float64Array;
 }
 
 export interface AddTargetOptions {
@@ -465,6 +552,10 @@ interface FighterEntity {
   readonly sensorInputScratch: Mutable<SensorBusInput>;
   readonly sensorSampleScratch: MutableSensorSample;
   readonly fcsInputScratch: Mutable<FighterFcsStepInput>;
+  readonly customFcsOutScratch: FighterFcsOutput;
+  readonly nozzleFlatScratch: Float64Array;
+  readonly runtimeViewScratch: Mutable<FighterRuntimeView>;
+  customFcsHook: FighterCustomFcsHook | null;
   outDerivRef: Float64Array | null;
 
   // 计数与遥测缓存
@@ -574,6 +665,7 @@ interface VehicleEntity {
   readonly railFwdAxisBodyTmp: Float64Array;
   readonly railFwdNedTmp: Float64Array;
   readonly railRelVelNedTmp: Float64Array;
+  readonly runtimeViewScratch: Mutable<VehicleRuntimeView>;
   outDerivRef: Float64Array | null;
 
   // 统计与 CPA 追踪
@@ -730,9 +822,12 @@ export class SimulationWorld {
     const heading = opts.initialHeadingRad ?? 0;
 
     // 默认初始平飞状态
-    let alphaInit = opts.initialAlphaRad ?? 0.04;
-    let throttleInit = 0.45;
-    let deltaEInit = -0.02;
+    const isGroundStart = !opts.autoTrim && opts.initialMach < 0.05;
+    let alphaInit = opts.initialAlphaRad ?? (isGroundStart ? 0 : 0.04);
+    let throttleInit = opts.initialThrottle !== undefined
+      ? clampValue(opts.initialThrottle, 0, 1)
+      : (isGroundStart ? 0.0 : 0.45);
+    let deltaEInit = isGroundStart ? 0 : -0.02;
 
     if (opts.autoTrim) {
       const trimSol = this.solveFighterLevelTrim(
@@ -745,7 +840,9 @@ export class SimulationWorld {
       );
       if (trimSol) {
         alphaInit = opts.initialAlphaRad ?? trimSol.alphaRad;
-        throttleInit = trimSol.throttle;
+        throttleInit = opts.initialThrottle !== undefined
+          ? clampValue(opts.initialThrottle, 0, 1)
+          : trimSol.throttle;
         deltaEInit = trimSol.deltaERad;
       }
     }
@@ -843,6 +940,55 @@ export class SimulationWorld {
       cgM: massSnap.cgM
     };
 
+    const customFcsOutScratch: FighterFcsOutput = {
+      deltaECmdRad: deltaEInit,
+      deltaACmdRad: 0,
+      deltaRCmdRad: 0,
+      throttleCmd: throttleInit,
+      nozzleAngleCmdsRad: units.map((u) => new Float64Array(u.nozzle.axisCount))
+    };
+    const nozzleFlatScratch = new Float64Array(Math.max(1, totalNozzleAxes));
+    const ledger = createAeroTelemetryLedger();
+    const initialGearCtrl = createDefaultGearControl({
+      deployed: opts.initialGearDeployed ?? true
+    });
+    const runtimeViewScratch: Mutable<FighterRuntimeView> = {
+      id: opts.id,
+      timeSec: this.timeSec,
+      stepCount: 0,
+      posNedM: posView,
+      velNedMS: velNedTmp,
+      quat: quatView,
+      omegaBodyRadS: omegaView,
+      airspeedMS: vt,
+      mach: opts.initialMach,
+      altitudeM: -state[STATE_IDX_POS + 2]!,
+      altitudeAglM: Math.max(0, gear.config.groundNedZM - state[STATE_IDX_POS + 2]!),
+      alphaRad: alphaInit,
+      betaRad: 0,
+      dynamicPressurePa: 0.5 * atm.densityKgM3 * vt * vt,
+      nzG: 1,
+      massKg: 0,
+      fuelMassKg: 0,
+      fuelMaxKg: 0,
+      activeFidelity: 'placeholder',
+      deltaERad: deltaEInit,
+      deltaARad: 0,
+      deltaRRad: 0,
+      throttle: throttleInit,
+      pilotMode: pilotCommand.mode,
+      nozzleDeflectionsRad: nozzleFlatScratch,
+      nozzleAxisCount: totalNozzleAxes,
+      engineCount: units.length,
+      afterburnerLitMask: 0,
+      spoolMean: 0,
+      totalGrossThrustN: 0,
+      gearDeployed: initialGearCtrl.deployed,
+      gearContactCount: 0,
+      storesAttachedMask: 0,
+      ledger
+    };
+
     const entity: FighterEntity = {
       id: opts.id,
       airframe,
@@ -875,7 +1021,7 @@ export class SimulationWorld {
       nozzleSpecs,
       nozzleContinuousFlags,
       pilotCommand,
-      gearControl: createDefaultGearControl(),
+      gearControl: initialGearCtrl,
       discreteEngines,
       engineGrossThrustsN,
       zohDrydenNoise: createVec3(),
@@ -886,7 +1032,7 @@ export class SimulationWorld {
       zohThrottleCmd: throttleInit,
       atm: createAtmosphereSample(),
       aeroIn: createAeroEvalInput(),
-      ledger: createAeroTelemetryLedger(),
+      ledger,
       propOut: createPropulsionOutput(),
       tfScratch: createTurbofanEvalResult(),
       tfEvalIn,
@@ -908,6 +1054,10 @@ export class SimulationWorld {
       sensorInputScratch,
       sensorSampleScratch,
       fcsInputScratch,
+      customFcsOutScratch,
+      nozzleFlatScratch,
+      runtimeViewScratch,
+      customFcsHook: null,
       outDerivRef: null,
       stepCount: 0,
       fcsTickCounter: 0,
@@ -1199,6 +1349,7 @@ export class SimulationWorld {
 
     const massSnap = createMassSnapshot();
     const inertiaDiagTmp = createVec3();
+    const velNedTmp = createVec3();
     const prevPosNedM = createVec3();
     const prevVelNedMS = createVec3();
     const specificForceBodyMS2 = createVec3();
@@ -1324,7 +1475,7 @@ export class SimulationWorld {
       inertiaDiagTmp,
       gustBodyTmp: createVec3(),
       airVelBodyTmp: createVec3(),
-      velNedTmp: createVec3(),
+      velNedTmp,
       prevPosNedM,
       prevVelNedMS,
       prevTgtPosNedM: createVec3(),
@@ -1352,6 +1503,37 @@ export class SimulationWorld {
       railFwdAxisBodyTmp: createVec3(1, 0, 0),
       railFwdNedTmp: createVec3(),
       railRelVelNedTmp: createVec3(),
+      runtimeViewScratch: {
+        id: params.id,
+        timeSec: this.timeSec,
+        stepCount: 0,
+        mounted: params.mounted,
+        onRail: false,
+        posNedM: posView,
+        velNedMS: velNedTmp,
+        quat: quatView,
+        omegaBodyRadS: omegaView,
+        speedMS: 0,
+        mach: 0,
+        altitudeM: 0,
+        alphaRad: 0,
+        betaRad: 0,
+        dynamicPressurePa: 0,
+        normalAccelG: 0,
+        lateralAccelG: 0,
+        motorBurning: false,
+        backPressureDeltaN: 0,
+        jetVaneForceNormN: 0,
+        timeSinceLaunchSec: 0,
+        guidanceActive: false,
+        cpaReached: false,
+        bestCpaDistanceM: Infinity,
+        rangeToTargetM: Infinity,
+        massKg: 0,
+        finDeltaERad: 0,
+        finDeltaRRad: 0,
+        finDeltaARad: 0
+      },
       outDerivRef: null,
       stepCount: 0,
       cpaReached: false,
@@ -1486,6 +1668,145 @@ export class SimulationWorld {
       throw new Error(`Fighter "${fighterId}" not found`);
     }
     f.pilotCommand = cmd;
+  }
+
+  public setFighterGearControl(fighterId: string, ctrl: GearControlInput): void {
+    const f = this.fighters.get(fighterId);
+    if (!f) {
+      throw new Error(`Fighter "${fighterId}" not found`);
+    }
+    f.gearControl = ctrl;
+  }
+
+  public setFighterFcsOverride(fighterId: string, hook: FighterCustomFcsHook | null): void {
+    const f = this.fighters.get(fighterId);
+    if (!f) {
+      throw new Error(`Fighter "${fighterId}" not found`);
+    }
+    f.customFcsHook = hook;
+  }
+
+  public getFighterIds(): readonly string[] {
+    return this.fighterList.map((f) => f.id);
+  }
+
+  public getVehicleIds(): readonly string[] {
+    return this.vehicleList.map((v) => v.id);
+  }
+
+  public getTargetIds(): readonly string[] {
+    return this.targetList.map((t) => t.id);
+  }
+
+  /**
+   * 零堆分配读取战机实时扩展遥测视图（直接引用预分配缓冲区，供 Worker 60Hz 打包）。
+   */
+  public getFighterRuntimeView(fighterId: string): FighterRuntimeView {
+    const f = this.fighters.get(fighterId);
+    if (!f) throw new Error(`Fighter "${fighterId}" not found`);
+    const mass = f.body.evaluateMass(f.state, f.massSnap);
+    quatRotateBodyToNed(f.velNedTmp, f.state, f.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
+
+    let fuelMassKg = 0;
+    let fuelMaxKg = 0;
+    for (let i = 0; i < f.massModel.variableMassCount; i++) {
+      fuelMassKg += Math.max(0, f.state[STATE_IDX_VAR_MASS + i]!);
+      fuelMaxKg += f.airframe.fuelTanks[i]?.maxMassKg ?? 0;
+    }
+
+    let abMask = 0;
+    let spoolSum = 0;
+    let totalGrossThrustN = 0;
+    for (let i = 0; i < f.units.length; i++) {
+      if (f.discreteEngines[i]!.afterburnerLit) {
+        abMask |= 1 << i;
+      }
+      spoolSum += f.state[f.spoolOffset + i]!;
+      totalGrossThrustN += f.engineGrossThrustsN[i]!;
+    }
+
+    for (let k = 0; k < f.totalNozzleAxes; k++) {
+      f.nozzleFlatScratch[k] = f.state[f.nozzleActOffset + k]!;
+    }
+
+    let storesMask = 0;
+    for (let s = 0; s < f.massModel.stores.length; s++) {
+      if (f.massModel.stores[s]!.attached) {
+        storesMask |= 1 << s;
+      }
+    }
+
+    const view = f.runtimeViewScratch;
+    view.timeSec = this.timeSec;
+    view.stepCount = f.stepCount;
+    view.airspeedMS = f.lastAirspeedMS;
+    view.mach = f.lastMach;
+    view.altitudeM = -f.state[STATE_IDX_POS + 2]!;
+    view.altitudeAglM = Math.max(0, f.gear.config.groundNedZM - f.state[STATE_IDX_POS + 2]!);
+    view.alphaRad = f.lastAlphaRad;
+    view.betaRad = f.lastBetaRad;
+    view.dynamicPressurePa = f.lastDynamicPressurePa;
+    view.nzG = -f.specificForceBodyMS2[2]! / G0;
+    view.massKg = mass.totalMassKg;
+    view.fuelMassKg = fuelMassKg;
+    view.fuelMaxKg = fuelMaxKg;
+    view.activeFidelity = f.lastFidelity;
+    view.deltaERad = f.state[f.surfActOffset]!;
+    view.deltaARad = f.state[f.surfActOffset + 1]!;
+    view.deltaRRad = f.state[f.surfActOffset + 2]!;
+    view.throttle = f.zohThrottleCmd;
+    view.pilotMode = f.pilotCommand.mode;
+    view.afterburnerLitMask = abMask;
+    view.spoolMean = f.units.length > 0 ? spoolSum / f.units.length : 0;
+    view.totalGrossThrustN = totalGrossThrustN;
+    view.gearDeployed = f.gearControl.deployed;
+    view.gearContactCount = f.gearOut.contactCount;
+    view.storesAttachedMask = storesMask;
+    return view;
+  }
+
+  /**
+   * 零堆分配读取验证弹实时遥测视图。
+   */
+  public getVehicleRuntimeView(vehicleId: string): VehicleRuntimeView {
+    const v = this.vehicles.get(vehicleId);
+    if (!v) throw new Error(`Vehicle "${vehicleId}" not found`);
+    const mass = v.body.evaluateMass(v.state, v.massSnap);
+    quatRotateBodyToNed(v.velNedTmp, v.state, v.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
+    const ay = v.specificForceBodyMS2[1]!;
+    const az = v.specificForceBodyMS2[2]!;
+    const view = v.runtimeViewScratch;
+    view.timeSec = this.timeSec;
+    view.stepCount = v.stepCount;
+    view.mounted = v.mounted;
+    view.onRail = v.onRail;
+    view.speedMS = v.lastSpeedMS;
+    view.mach = v.lastMach;
+    view.altitudeM = -v.state[STATE_IDX_POS + 2]!;
+    view.alphaRad = v.lastAlphaRad;
+    view.betaRad = v.lastBetaRad;
+    view.dynamicPressurePa = v.lastDynamicPressurePa;
+    view.normalAccelG = -az / G0;
+    view.lateralAccelG = Math.hypot(ay, az) / G0;
+    view.motorBurning = v.lastMotorBurning;
+    view.backPressureDeltaN = v.lastBackPressureDeltaN;
+    view.jetVaneForceNormN = v.lastJetVaneForceNormN;
+    view.timeSinceLaunchSec = v.mounted ? 0 : Math.max(0, this.timeSec - v.releaseTimeSec);
+    view.guidanceActive = this.isVehicleGuidanceActive(v.id);
+    view.cpaReached = v.cpaReached;
+    view.bestCpaDistanceM = v.bestCpaDistanceM;
+    view.rangeToTargetM = v.lastRangeToTargetM;
+    view.massKg = mass.totalMassKg;
+    view.finDeltaERad = v.state[v.finActOffset]!;
+    view.finDeltaRRad = v.state[v.finActOffset + 1]!;
+    view.finDeltaARad = v.state[v.finActOffset + 2]!;
+    return view;
+  }
+
+  public getTargetRuntimeView(targetId: string): TargetRuntimeView {
+    const t = this.targets.get(targetId);
+    if (!t) throw new Error(`Target "${targetId}" not found`);
+    return t;
   }
 
   public setVehicleAutopilotAccelCommand(
@@ -2281,13 +2602,51 @@ export class SimulationWorld {
         fcsIn.inertiaDiagKgM2 = f.inertiaDiagTmp;
         fcsIn.engineGrossThrustsN = f.engineGrossThrustsN;
 
-        const fcsOut = f.fcs.step(fcsIn);
-        f.zohDeltaECmd = fcsOut.deltaECmdRad;
-        f.zohDeltaACmd = fcsOut.deltaACmdRad;
-        f.zohDeltaRCmd = fcsOut.deltaRCmdRad;
-        f.zohThrottleCmd = fcsOut.throttleCmd;
-        for (let i = 0; i < fcsOut.nozzleAngleCmdsRad.length; i++) {
-          f.zohNozzleCmds[i]!.set(fcsOut.nozzleAngleCmdsRad[i]!);
+        const baselineOut = f.fcs.step(fcsIn);
+        let activeOut: FighterFcsOutput = baselineOut;
+        if (f.customFcsHook) {
+          const customOut = f.customFcsOutScratch;
+          customOut.deltaECmdRad = baselineOut.deltaECmdRad;
+          customOut.deltaACmdRad = baselineOut.deltaACmdRad;
+          customOut.deltaRCmdRad = baselineOut.deltaRCmdRad;
+          customOut.throttleCmd = baselineOut.throttleCmd;
+          for (let i = 0; i < baselineOut.nozzleAngleCmdsRad.length; i++) {
+            customOut.nozzleAngleCmdsRad[i]!.set(baselineOut.nozzleAngleCmdsRad[i]!);
+          }
+          f.customFcsHook(fcsIn, baselineOut, customOut);
+          // 强制输出限幅与 NaN/Infinity 保护
+          customOut.deltaECmdRad = Number.isFinite(customOut.deltaECmdRad)
+            ? clampValue(customOut.deltaECmdRad, f.surfSpecs[0].minPos, f.surfSpecs[0].maxPos)
+            : baselineOut.deltaECmdRad;
+          customOut.deltaACmdRad = Number.isFinite(customOut.deltaACmdRad)
+            ? clampValue(customOut.deltaACmdRad, f.surfSpecs[1].minPos, f.surfSpecs[1].maxPos)
+            : baselineOut.deltaACmdRad;
+          customOut.deltaRCmdRad = Number.isFinite(customOut.deltaRCmdRad)
+            ? clampValue(customOut.deltaRCmdRad, f.surfSpecs[2].minPos, f.surfSpecs[2].maxPos)
+            : baselineOut.deltaRCmdRad;
+          customOut.throttleCmd = Number.isFinite(customOut.throttleCmd)
+            ? clampValue(customOut.throttleCmd, 0, 1)
+            : baselineOut.throttleCmd;
+          let axIdx = 0;
+          for (let uIdx = 0; uIdx < customOut.nozzleAngleCmdsRad.length; uIdx++) {
+            const arr = customOut.nozzleAngleCmdsRad[uIdx]!;
+            const baseArr = baselineOut.nozzleAngleCmdsRad[uIdx]!;
+            for (let j = 0; j < arr.length; j++) {
+              const sp = f.nozzleSpecs[axIdx]!;
+              arr[j] = Number.isFinite(arr[j]!)
+                ? clampValue(arr[j]!, sp.minPos, sp.maxPos)
+                : baseArr[j]!;
+              axIdx++;
+            }
+          }
+          activeOut = customOut;
+        }
+        f.zohDeltaECmd = activeOut.deltaECmdRad;
+        f.zohDeltaACmd = activeOut.deltaACmdRad;
+        f.zohDeltaRCmd = activeOut.deltaRCmdRad;
+        f.zohThrottleCmd = activeOut.throttleCmd;
+        for (let i = 0; i < activeOut.nozzleAngleCmdsRad.length; i++) {
+          f.zohNozzleCmds[i]!.set(activeOut.nozzleAngleCmdsRad[i]!);
         }
       } else {
         f.zohThrottleCmd = f.pilotCommand.throttle;

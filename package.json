@@ -8,8 +8,11 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "node ./node_modules/typescript/bin/tsc -b packages/core",
+    "typecheck": "node ./node_modules/typescript/bin/tsc -b packages/core && node ./node_modules/typescript/bin/tsc -p apps/web/tsconfig.json --noEmit",
+    "build:web": "node ./node_modules/vite/bin/vite.js build apps/web",
+    "dev:web": "node ./node_modules/vite/bin/vite.js apps/web --host 127.0.0.1 --port 5173",
     "test": "node ./node_modules/vitest/vitest.mjs run",
+    "test:web": "node ./node_modules/vitest/vitest.mjs run --config apps/web/vitest.config.ts",
     "test:phase1": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase1",
     "test:phase2a": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2a",
     "test:phase2b": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2b",
