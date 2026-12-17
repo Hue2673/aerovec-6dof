@@ -1,0 +1,219 @@
+{
+  "schemaVersion": "1.0.0",
+  "generatorScript": "scripts/gen-assets/generate_all.py",
+  "windTunnelSources": [
+    {
+      "assetPath": "assets/aerotables/f16_tp1538_subsonic.json",
+      "originalReport": "NASA TP-1538 (Nguyen et al., Dec 1979)",
+      "ntrsUrl": "https://ntrs.nasa.gov/api/citations/19800005879/downloads/19800005879.txt",
+      "ntrsSha256": "ac0b77fbff4032a67dea2f11601388ee62f96935944687e41e40b851157be85a",
+      "digitalSourceUrl": "https://raw.githubusercontent.com/isrlab/F16Model.jl/master/src/data/F16AeroData.h5",
+      "digitalSourceLicense": "MIT License (Texas A&M ISRL)",
+      "digitalSourceSha256": "b9ac8d21cfb749c0e9897766d5f7b3cdcfdafc86ef8e948c064aafdc2e453f07"
+    }
+  ],
+  "assets": [
+    {
+      "path": "assets/aerotables/f16_tp1538_subsonic.json",
+      "id": "f16_tp1538_subsonic",
+      "type": "aerotable",
+      "fidelity": "wind_tunnel",
+      "sha256": "032cec1e1e592978267d66003b536d9ff1783f09aad4e20f2f947d1d0ee9e512",
+      "provenance": {
+        "sourceTitle": "NASA TP-1538 (Nguyen et al., Dec 1979) via Texas A&M ISRL F16Model.jl F16AeroData.h5",
+        "sourceUrl": "https://ntrs.nasa.gov/citations/19800005879 | https://raw.githubusercontent.com/isrlab/F16Model.jl/master/src/data/F16AeroData.h5",
+        "license": "U.S. Government Public Domain (NASA TP-1538) + MIT License (isrlab/F16Model.jl)",
+        "sourceSha256": "b9ac8d21cfb749c0e9897766d5f7b3cdcfdafc86ef8e948c064aafdc2e453f07",
+        "transcriptionMethod": "Pure-Python HDF5 v0 binary parser extracting IEEE-754 float64 arrays reshaped in Fortran order (alpha1[-20..90deg], beta1[-30..30deg], dh1[-25..25deg]), combined with TP-1538 LEF=0/25 auto-schedule, converted to SI/rad, and aileron delta tables sign-inverted to match platform right-wing-TE-up positive deltaA.",
+        "notes": "Cross-checked against NASA NTRS 19800005879.txt (SHA-256 ac0b77fbff4032a67dea2f11601388ee62f96935944687e41e40b851157be85a) and BSD-3-Clause casadi_f16.py (SHA-256 e47b3231bc547791467d999fc7fbd670ef000c015786a7f70ddaf6445a57212c)."
+      }
+    },
+    {
+      "path": "assets/aerotables/f16_synthetic_supersonic.json",
+      "id": "f16_synthetic_supersonic",
+      "type": "aerotable",
+      "fidelity": "synthetic_extension",
+      "sha256": "d041bfaf01a3d97020afa66de8ba8c2c0753f7f197684aad4b6cfdfa43189a3c",
+      "provenance": {
+        "sourceTitle": "AeroVec-6DOF Reproducible DATCOM/3D Supersonic Extension Script (generate_all.py)",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT / Independently authored from textbook 3D Helmbold & supersonic lift-line formulas",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Deterministic analytical 3D Helmbold/transonic wave-drag/supersonic tip-corrected wing + tail model anchored to F-16 geometry (S=27.87 m^2, b=9.144 m, AR=3.0).",
+        "notes": "Explicitly tagged synthetic_extension; telemetry UI must display '合成数据' badge when Mach > 0.55."
+      }
+    },
+    {
+      "path": "assets/aerotables/fa18_harv_nasa.json",
+      "id": "fa18_harv_nasa",
+      "type": "aerotable",
+      "fidelity": "illustrative",
+      "sha256": "64700d8bf7cc88b311a13c0a7935f681663d71263f74c0859cc88bbcc4952d80",
+      "provenance": {
+        "sourceTitle": "NASA TM-107601 F/A-18 HARV Configuration + Illustrative High-Alpha Aerodynamic Table (Option A)",
+        "sourceUrl": "https://ntrs.nasa.gov/api/citations/19920024293/downloads/19920024293.txt | scripts/gen-assets/generate_all.py",
+        "license": "U.S. Government Public Domain (TM-107601 geometry/mass) + Project MIT (illustrative aero generation)",
+        "sourceSha256": "9b656e78b7f19b3940cb243dae8be6fd3c626bd68d18b49d039e97440bfad230",
+        "transcriptionMethod": "Original McDonnell Douglas (MDC A7247 / mdcf18) F/A-18 wind-tunnel lookup files are proprietary and not included in public NASA TM-107601. Per approved Option A, airframe geometry/mass/inertia/TVCS limits are transcribed from NASA TM-107601, while this aerodynamic table is deterministically generated and explicitly labeled fidelity='illustrative' (never wind_tunnel).",
+        "notes": "Used for high-alpha post-stall & spin recovery consistency demonstrations; telemetry UI displays illustrative/synthetic badge."
+      }
+    },
+    {
+      "path": "assets/aerotables/su35_illustrative.json",
+      "id": "su35_illustrative",
+      "type": "aerotable",
+      "fidelity": "illustrative",
+      "sha256": "e394ed20a7486d4f7251414e18879e066a46a725bbe54421139f91059bbaee93",
+      "provenance": {
+        "sourceTitle": "Illustrative Twin-Engine Canted-32deg TVC Fighter Aerodynamic Table",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (illustrative aerodynamic demonstration model)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Deterministic illustrative twin-tail supermaneuverable fighter aerodynamic table covering alpha in [-15°, 90°], Mach in [0, 2.2].",
+        "notes": "Explicitly illustrative for canted 32-deg dual-nozzle geometry and post-stall consistency demonstrations."
+      }
+    },
+    {
+      "path": "assets/engines/f110_aven_parametric.json",
+      "id": "f110_aven_parametric",
+      "type": "engine",
+      "fidelity": "parametric_open",
+      "sha256": "326411f4ed68e179fad56f1de83f90b61e982af4c0238bda06ff6314d7e14a28",
+      "provenance": {
+        "sourceTitle": "Parametric Open-Envelope F110-GE-129 Afterburning Turbofan + Axisymmetric AVEN Nozzle",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (parametric synthesis from public sea-level MIL/AB thrust & airflow specs)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Separate F_gross(M,h,PLA) and mdot_air(M,h,PLA) 3D tables generated from public MIL (~76 kN), MAX AB (~129 kN), and SL airflow (~122 kg/s) ratings."
+      }
+    },
+    {
+      "path": "assets/engines/f404_harv_vanes.json",
+      "id": "f404_harv_vanes",
+      "type": "engine",
+      "fidelity": "parametric_open",
+      "sha256": "b70ddf1f5687cbd0f8a662e9fb3d4be1446c56465e7fa7846ca4b1a4f013aec5",
+      "provenance": {
+        "sourceTitle": "NASA TM-107601 & TM-4772 F404-GE-400 + HARV 3-Vane Thrust Vectoring System",
+        "sourceUrl": "https://ntrs.nasa.gov/api/citations/19920024293/downloads/19920024293.txt",
+        "license": "U.S. Government Public Domain (TM-107601/TM-4772 limits) + Project MIT (parametric 3D tables)",
+        "sourceSha256": "9b656e78b7f19b3940cb243dae8be6fd3c626bd68d18b49d039e97440bfad230",
+        "transcriptionMethod": "Single-engine F404-GE-400 separated F_gross/mdot_air tables paired with NASA HARV effective pitch/yaw vane vectoring limits (±20°, 80°/s)."
+      }
+    },
+    {
+      "path": "assets/engines/al41f1s_canted.json",
+      "id": "al41f1s_canted",
+      "type": "engine",
+      "fidelity": "illustrative",
+      "sha256": "41260551dffb2c67e77e70f2c5686113141283f4d8d1f3875dee5179f0214ff2",
+      "provenance": {
+        "sourceTitle": "Illustrative AL-41F1S-Class Afterburning Turbofan with 32-deg Canted Single-Plane Nozzle",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (illustrative twin-engine canted TVC propulsion model)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Deterministic parametric F_gross/mdot_air tables with single-plane canted hinge axis (+/-15 deg, 60 deg/s)."
+      }
+    },
+    {
+      "path": "assets/engines/sr_tvc_motor.json",
+      "id": "sr_tvc_motor",
+      "type": "engine",
+      "fidelity": "illustrative",
+      "sha256": "134d329e2e95bf42964a1de8c33d26b2327119a5289162ca236ea99b474781cc",
+      "provenance": {
+        "sourceTitle": "Generic Short-Range High-Agility Solid Rocket Motor with Cruciform Jet Vanes",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (generic educational supersonic test-vehicle motor)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Illustrative single-stage solid rocket thrust/mass-flow schedule with 4 cruciform jet vanes (3.5% intrinsic loss, 20 deg stall, zero force at burnout).",
+        "notes": "Generic educational parameter set; not modeled after any real-world weapon."
+      }
+    },
+    {
+      "path": "assets/engines/mr_glide_motor.json",
+      "id": "mr_glide_motor",
+      "type": "engine",
+      "fidelity": "illustrative",
+      "sha256": "a41c4df2f53ccdc090cd8cc1a7d859c52f7cdfdf0b6a9dd9fcd1b1b6ed4de937",
+      "provenance": {
+        "sourceTitle": "Generic Medium-Range Dual-Thrust Solid Rocket Motor",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (generic educational supersonic glide-vehicle motor)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Illustrative boost-sustain dual-thrust curve (4.0s boost + 7.0s sustain) with exit area Ae for altitude back-pressure compensation.",
+        "notes": "Generic educational parameter set; not modeled after any real-world weapon."
+      }
+    },
+    {
+      "path": "assets/airframes/f16_baseline.json",
+      "id": "f16_baseline",
+      "type": "airframe",
+      "fidelity": "wind_tunnel",
+      "sha256": "a09331dfff7854575aded75f91e09801a430261e1b52017f838dd5fe77fe5244",
+      "provenance": {
+        "sourceTitle": "NASA TP-1538 Table I Mass/Inertia/Geometry + F110 Parametric + Synthetic Supersonic Layer",
+        "sourceUrl": "https://ntrs.nasa.gov/citations/19800005879",
+        "license": "U.S. Government Public Domain (NASA TP-1538) + MIT (tables & extension)",
+        "sourceSha256": "ac0b77fbff4032a67dea2f11601388ee62f96935944687e41e40b851157be85a",
+        "transcriptionMethod": "Transcribed directly from NASA TP-1538 Table I (91,188 N weight, Ixx=12875, Iyy=75674, Izz=85552, Ixz=1331 kg*m^2, S=27.87 m^2, b=9.144 m, cbar=3.45 m)."
+      }
+    },
+    {
+      "path": "assets/airframes/fa18_harv_tvc.json",
+      "id": "fa18_harv_tvc",
+      "type": "airframe",
+      "fidelity": "illustrative",
+      "sha256": "12c454187f7b794b5aa766ca5e1f28bd65071875ff380329b36322f501caa463",
+      "provenance": {
+        "sourceTitle": "NASA TM-107601 Table 3.3/3.5 Mass, Geometry & TVCS Specs + Illustrative Aero Table (Option A)",
+        "sourceUrl": "https://ntrs.nasa.gov/api/citations/19920024293/downloads/19920024293.txt",
+        "license": "U.S. Government Public Domain (NASA TM-107601) + Project MIT (illustrative aero)",
+        "sourceSha256": "9b656e78b7f19b3940cb243dae8be6fd3c626bd68d18b49d039e97440bfad230",
+        "transcriptionMethod": "Weight (33,310 lb -> 15,109.2 kg), Ixx/Iyy/Izz/Ixz, wing geometry (400 ft^2, 37.42 ft, 11.52 ft), and stabilator/TVCS limits transcribed from NASA TM-107601; aero table explicitly tagged illustrative per Option A."
+      }
+    },
+    {
+      "path": "assets/airframes/su35_illustrative.json",
+      "id": "su35_illustrative",
+      "type": "airframe",
+      "fidelity": "illustrative",
+      "sha256": "9b5a8bde457fa58496d33f13d4e517b9b8f9888fe5e24ff23994dbf39e885f30",
+      "provenance": {
+        "sourceTitle": "Illustrative Twin-Engine Canted-32deg Single-Plane TVC Fighter Configuration",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (illustrative engineering demonstration)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Explicitly illustrative twin-engine geometry featuring mirrored +/-32 deg canted single-plane nozzles (control effectiveness matrix rank 2)."
+      }
+    },
+    {
+      "path": "assets/vehicles/generic_sr_tvc_vehicle.json",
+      "id": "generic_sr_tvc_vehicle",
+      "type": "vehicle",
+      "fidelity": "illustrative",
+      "sha256": "c504b5f3d145c0a9c3425a9a73e6aead08b3710690f6f854640bf6ece28f71f8",
+      "provenance": {
+        "sourceTitle": "Generic Educational Short-Range Jet-Vane Supersonic Test Vehicle",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (educational 6-DOF guidance/autopilot testbed; not modeled after any real weapon)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Parametric slender-body Jorgensen + Nielsen aerodynamic model with dual power-on/power-off C_A(M) curves and cruciform jet vanes."
+      }
+    },
+    {
+      "path": "assets/vehicles/generic_mr_glide_vehicle.json",
+      "id": "generic_mr_glide_vehicle",
+      "type": "vehicle",
+      "fidelity": "illustrative",
+      "sha256": "b4b445a63139e23b4eafc5f9b06e323db00a35bdacb36a3e88a15fd310f64ff7",
+      "provenance": {
+        "sourceTitle": "Generic Educational Medium-Range Dual-Thrust Supersonic Glide Test Vehicle",
+        "sourceUrl": "scripts/gen-assets/generate_all.py",
+        "license": "Project MIT (educational 6-DOF lofted-glide/autopilot testbed; not modeled after any real weapon)",
+        "sourceSha256": "deterministic-generated-from-script",
+        "transcriptionMethod": "Parametric slender-body Jorgensen + Nielsen aerodynamic model with dual power-on/power-off C_A(M) curves and dual-thrust rocket motor."
+      }
+    }
+  ]
+}

@@ -1,0 +1,171 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "generic_mr_glide_vehicle",
+  "name": "Generic Medium-Range Dual-Thrust Supersonic Glide Vehicle (Illustrative)",
+  "type": "vehicle",
+  "units": "SI",
+  "angleUnit": "rad",
+  "axes": "body",
+  "signConventions": {
+    "deltaE": "trailing_edge_down_positive_negative_Cm",
+    "deltaA": "right_aileron_trailing_edge_up_positive_positive_Cl",
+    "deltaR": "trailing_edge_left_positive_negative_Cn",
+    "moments": "FRD_right_hand_rule"
+  },
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "Generic Educational Medium-Range Dual-Thrust Supersonic Glide Test Vehicle",
+    "sourceUrl": "scripts/gen-assets/generate_all.py",
+    "license": "Project MIT (educational 6-DOF lofted-glide/autopilot testbed; not modeled after any real weapon)",
+    "sourceSha256": "deterministic-generated-from-script",
+    "transcriptionMethod": "Parametric slender-body Jorgensen + Nielsen aerodynamic model with dual power-on/power-off C_A(M) curves and dual-thrust rocket motor."
+  },
+  "integrationDtSec": 0.0025,
+  "refGeometry": {
+    "S": 0.0254469,
+    "b": 0.18,
+    "cbar": 0.18,
+    "d": 0.18
+  },
+  "momentRef": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "airframeMass": {
+    "id": "mr_body_structure",
+    "massKg": 108.0,
+    "positionM": [
+      0.22,
+      0.0,
+      0.0
+    ],
+    "inertia": {
+      "ixx": 0.48,
+      "iyy": 118.0,
+      "izz": 118.0,
+      "ixy": 0.0,
+      "ixz": 0.0,
+      "iyz": 0.0
+    }
+  },
+  "propellantMass": {
+    "id": "mr_propellant",
+    "initialMassKg": 72.0,
+    "maxMassKg": 72.0,
+    "positionM": [
+      -0.3,
+      0.0,
+      0.0
+    ],
+    "fullInertia": {
+      "ixx": 0.3,
+      "iyy": 16.4,
+      "izz": 16.4,
+      "ixy": 0.0,
+      "ixz": 0.0,
+      "iyz": 0.0
+    },
+    "emptyCutoffKg": 0.02
+  },
+  "slenderBodyAero": {
+    "baseAreaM2": 0.0254469,
+    "refAreaM2": 0.0254469,
+    "planformAreaM2": 0.61101,
+    "etaCrossflow": 0.7,
+    "bodyCpFromRefM": 0.25,
+    "finSet": {
+      "exposedAreaM2": 0.115,
+      "aspectRatio": 2.4,
+      "halfChordSweepRad": 0.48869219,
+      "cpFromRefM": -1.52,
+      "kWingOnBody": 1.28,
+      "kBodyOnWing": 0.36,
+      "kControlTotal": 1.38,
+      "finControlAreaRatio": 0.42,
+      "rollMomentArmM": 0.22
+    },
+    "machGrid": [
+      0.0,
+      0.6,
+      0.9,
+      1.05,
+      1.4,
+      2.2,
+      3.5,
+      5.0
+    ],
+    "caPowerOn": [
+      0.2,
+      0.22,
+      0.34,
+      0.52,
+      0.43,
+      0.31,
+      0.24,
+      0.2
+    ],
+    "caPowerOff": [
+      0.33,
+      0.37,
+      0.53,
+      0.76,
+      0.63,
+      0.46,
+      0.35,
+      0.29
+    ],
+    "clp": -9.5,
+    "cmq": -540.0,
+    "cnr": -540.0,
+    "vMinMS": 25.0
+  },
+  "finActuators": {
+    "pitch": {
+      "minPos": -0.38397244,
+      "maxPos": 0.38397244,
+      "maxRate": 3.83972435,
+      "tauSec": 0.015,
+      "allowDiscreteFallback": false
+    },
+    "yaw": {
+      "minPos": -0.38397244,
+      "maxPos": 0.38397244,
+      "maxRate": 3.83972435,
+      "tauSec": 0.015,
+      "allowDiscreteFallback": false
+    },
+    "roll": {
+      "minPos": -0.31415927,
+      "maxPos": 0.31415927,
+      "maxRate": 3.83972435,
+      "tauSec": 0.015,
+      "allowDiscreteFallback": false
+    }
+  },
+  "engineRef": "mr_glide_motor",
+  "trackerSensor": {
+    "fidelityTier": "T1",
+    "fovRad": 0.06981317,
+    "gimbalLimitRad": 0.95993109,
+    "maxTrackRateRadS": 0.6981317,
+    "noiseStdRad": 0.0012,
+    "radomeSlope": -0.02,
+    "lockRangeM": 45000.0,
+    "minBlindRangeM": 80.0
+  },
+  "launchDynamics": {
+    "railLengthM": 0.0,
+    "ejectionImpulseNs": 650.0,
+    "guidanceInhibitSec": 0.4
+  },
+  "imuPosition": [
+    0.65,
+    0.0,
+    0.0
+  ],
+  "nzLimit": {
+    "positiveG": 30.0,
+    "negativeG": -30.0
+  }
+}

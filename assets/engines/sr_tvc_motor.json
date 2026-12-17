@@ -1,0 +1,207 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "sr_tvc_motor",
+  "type": "engine",
+  "kind": "solid_rocket",
+  "units": "SI",
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "Generic Short-Range High-Agility Solid Rocket Motor with Cruciform Jet Vanes",
+    "sourceUrl": "scripts/gen-assets/generate_all.py",
+    "license": "Project MIT (generic educational supersonic test-vehicle motor)",
+    "sourceSha256": "deterministic-generated-from-script",
+    "transcriptionMethod": "Illustrative single-stage solid rocket thrust/mass-flow schedule with 4 cruciform jet vanes (3.5% intrinsic loss, 20 deg stall, zero force at burnout).",
+    "notes": "Generic educational parameter set; not modeled after any real-world weapon."
+  },
+  "Ae": 0.0095,
+  "nozzleExitPointM": [
+    -1.42,
+    0.0,
+    0.0
+  ],
+  "thrustLineAngles": {
+    "pitchRad": 0.0,
+    "yawRad": 0.0
+  },
+  "burnTimeSec": 3.2,
+  "initialPropellantMassKg": 28.0,
+  "timeGridSec": [
+    0.0,
+    0.05,
+    0.4,
+    2.6,
+    3.05,
+    3.2
+  ],
+  "seaLevelThrustN": [
+    0.0,
+    23500.0,
+    24000.0,
+    21500.0,
+    9000.0,
+    0.0
+  ],
+  "massFlowRateKgS": [
+    0.0,
+    9.6,
+    9.8,
+    8.9,
+    3.8,
+    0.0
+  ],
+  "propellantSchedule": {
+    "fractionGrid": [
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "cgXM": [
+      -0.35,
+      -0.35,
+      -0.35,
+      -0.35,
+      -0.35
+    ],
+    "cgYM": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cgZM": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "ixxKgM2": [
+      0.0,
+      0.015,
+      0.032,
+      0.05,
+      0.068
+    ],
+    "iyyKgM2": [
+      0.0,
+      0.85,
+      1.8,
+      2.8,
+      3.85
+    ],
+    "izzKgM2": [
+      0.0,
+      0.85,
+      1.8,
+      2.8,
+      3.85
+    ]
+  },
+  "jetVanes": {
+    "id": "sr_cruciform_vanes",
+    "intrinsicLossFraction": 0.035,
+    "nozzlePointM": [
+      -1.42,
+      0.0,
+      0.0
+    ],
+    "zeroWhenBurnout": true,
+    "vanes": [
+      {
+        "name": "vane_top",
+        "positionM": [
+          -1.45,
+          0.0,
+          -0.06
+        ],
+        "forceAxis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "liftGainK": 0.14,
+        "inducedDragGain": 0.07,
+        "stallAngleRad": 0.34906585,
+        "postStallFloorRatio": 0.65,
+        "actuator": {
+          "minPos": -0.43633231,
+          "maxPos": 0.43633231,
+          "maxRate": 3.83972435,
+          "tauSec": 0.012
+        }
+      },
+      {
+        "name": "vane_bottom",
+        "positionM": [
+          -1.45,
+          0.0,
+          0.06
+        ],
+        "forceAxis": [
+          0.0,
+          1.0,
+          0.0
+        ],
+        "liftGainK": 0.14,
+        "inducedDragGain": 0.07,
+        "stallAngleRad": 0.34906585,
+        "postStallFloorRatio": 0.65,
+        "actuator": {
+          "minPos": -0.43633231,
+          "maxPos": 0.43633231,
+          "maxRate": 3.83972435,
+          "tauSec": 0.012
+        }
+      },
+      {
+        "name": "vane_right",
+        "positionM": [
+          -1.45,
+          0.06,
+          0.0
+        ],
+        "forceAxis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "liftGainK": 0.14,
+        "inducedDragGain": 0.07,
+        "stallAngleRad": 0.34906585,
+        "postStallFloorRatio": 0.65,
+        "actuator": {
+          "minPos": -0.43633231,
+          "maxPos": 0.43633231,
+          "maxRate": 3.83972435,
+          "tauSec": 0.012
+        }
+      },
+      {
+        "name": "vane_left",
+        "positionM": [
+          -1.45,
+          -0.06,
+          0.0
+        ],
+        "forceAxis": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "liftGainK": 0.14,
+        "inducedDragGain": 0.07,
+        "stallAngleRad": 0.34906585,
+        "postStallFloorRatio": 0.65,
+        "actuator": {
+          "minPos": -0.43633231,
+          "maxPos": 0.43633231,
+          "maxRate": 3.83972435,
+          "tauSec": 0.012
+        }
+      }
+    ]
+  }
+}

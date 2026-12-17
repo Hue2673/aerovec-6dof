@@ -1,0 +1,457 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "su35_illustrative",
+  "name": "Su-35S Illustrative (Dual 32-deg Canted Single-Plane TVC)",
+  "type": "airframe",
+  "units": "SI",
+  "angleUnit": "rad",
+  "axes": "body",
+  "signConventions": {
+    "deltaE": "trailing_edge_down_positive_negative_Cm",
+    "deltaA": "right_aileron_trailing_edge_up_positive_positive_Cl",
+    "deltaR": "trailing_edge_left_positive_negative_Cn",
+    "moments": "FRD_right_hand_rule"
+  },
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "Illustrative Twin-Engine Canted-32deg Single-Plane TVC Fighter Configuration",
+    "sourceUrl": "scripts/gen-assets/generate_all.py",
+    "license": "Project MIT (illustrative engineering demonstration)",
+    "sourceSha256": "deterministic-generated-from-script",
+    "transcriptionMethod": "Explicitly illustrative twin-engine geometry featuring mirrored +/-32 deg canted single-plane nozzles (control effectiveness matrix rank 2)."
+  },
+  "integrationDtSec": 0.005,
+  "refGeometry": {
+    "S": 62.0,
+    "b": 14.7,
+    "cbar": 4.65
+  },
+  "momentRef": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "airframeMass": {
+    "id": "su35_structure",
+    "massKg": 18500.0,
+    "positionM": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "inertia": {
+      "ixx": 64000.0,
+      "iyy": 295000.0,
+      "izz": 345000.0,
+      "ixy": 0.0,
+      "ixz": 2800.0,
+      "iyz": 0.0
+    }
+  },
+  "fuelTanks": [
+    {
+      "id": "su35_fuel_fwd",
+      "initialMassKg": 2500.0,
+      "maxMassKg": 5500.0,
+      "positionM": [
+        1.8,
+        0.0,
+        0.0
+      ],
+      "fullInertia": {
+        "ixx": 850.0,
+        "iyy": 600.0,
+        "izz": 600.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "burnPriority": 1,
+      "emptyCutoffKg": 0.05
+    },
+    {
+      "id": "su35_fuel_aft",
+      "initialMassKg": 2500.0,
+      "maxMassKg": 5500.0,
+      "positionM": [
+        -1.8,
+        0.0,
+        0.0
+      ],
+      "fullInertia": {
+        "ixx": 850.0,
+        "iyy": 600.0,
+        "izz": 600.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "burnPriority": 1,
+      "emptyCutoffKg": 0.05
+    }
+  ],
+  "hardpoints": [
+    {
+      "id": "pylon_left_outboard",
+      "positionM": [
+        -0.8,
+        -4.8,
+        0.35
+      ],
+      "massKg": 180.0,
+      "inertia": {
+        "ixx": 0.9,
+        "iyy": 140.0,
+        "izz": 140.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "attached": false,
+      "cdSubsonic": 0.002,
+      "cdTransonicPeak": 0.004,
+      "cdSupersonic": 0.0028
+    },
+    {
+      "id": "pylon_right_outboard",
+      "positionM": [
+        -0.8,
+        4.8,
+        0.35
+      ],
+      "massKg": 180.0,
+      "inertia": {
+        "ixx": 0.9,
+        "iyy": 140.0,
+        "izz": 140.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "attached": false,
+      "cdSubsonic": 0.002,
+      "cdTransonicPeak": 0.004,
+      "cdSupersonic": 0.0028
+    }
+  ],
+  "aeroTableRefs": {
+    "primary": "su35_illustrative"
+  },
+  "fallback": {
+    "CD90": 1.85,
+    "CNmax": 1.9,
+    "cx0": 0.024,
+    "cyMax": 1.45,
+    "clpSat": -0.36,
+    "cmqSat": -5.8,
+    "cnrSat": -0.34,
+    "vMinMS": 15.0,
+    "cpVsAlpha": [
+      [
+        0.0,
+        -0.05
+      ],
+      [
+        0.61086524,
+        -0.15
+      ],
+      [
+        1.22173048,
+        -0.22
+      ],
+      [
+        1.57079633,
+        -0.26
+      ]
+    ],
+    "strips": [
+      {
+        "pos": [
+          -0.3,
+          -4.0,
+          0.0
+        ],
+        "chord": 4.2,
+        "span": 5.8,
+        "cla": 3.3,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -0.3,
+          4.0,
+          0.0
+        ],
+        "chord": 4.2,
+        "span": 5.8,
+        "cla": 3.3,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -6.5,
+          0.0,
+          0.0
+        ],
+        "chord": 2.4,
+        "span": 6.4,
+        "cla": 3.1,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -6.2,
+          -1.6,
+          -1.8
+        ],
+        "chord": 2.3,
+        "span": 3.0,
+        "cla": 2.8,
+        "normalAxis": "y"
+      },
+      {
+        "pos": [
+          -6.2,
+          1.6,
+          -1.8
+        ],
+        "chord": 2.3,
+        "span": 3.0,
+        "cla": 2.8,
+        "normalAxis": "y"
+      }
+    ]
+  },
+  "groundEffect": {
+    "e": 0.8,
+    "AR": 3.48,
+    "kDownwash": 0.09,
+    "etaMin": 0.14,
+    "alphaStallStartRad": 0.26179939,
+    "alphaStallFullRad": 0.45378561
+  },
+  "actuators": {
+    "elevator": {
+      "minPos": -0.43633231,
+      "maxPos": 0.43633231,
+      "maxRate": 1.04719755,
+      "tauSec": 0.045,
+      "allowDiscreteFallback": false
+    },
+    "aileron": {
+      "minPos": -0.43633231,
+      "maxPos": 0.43633231,
+      "maxRate": 1.3962634,
+      "tauSec": 0.045,
+      "allowDiscreteFallback": false
+    },
+    "rudder": {
+      "minPos": -0.48869219,
+      "maxPos": 0.48869219,
+      "maxRate": 1.57079633,
+      "tauSec": 0.045,
+      "allowDiscreteFallback": false
+    }
+  },
+  "engines": [
+    {
+      "mountId": "left",
+      "engineRef": "al41f1s_canted",
+      "inletPointOverride": [
+        2.9,
+        -1.15,
+        0.55
+      ],
+      "hingePointOverride": [
+        -6.2,
+        -1.15,
+        0.08
+      ],
+      "nozzleAxesOverride": [
+        {
+          "name": "canted_left_32deg",
+          "axis": [
+            0.0,
+            0.8480481,
+            -0.52991926
+          ],
+          "minRad": -0.26179939,
+          "maxRad": 0.26179939,
+          "maxRateRadPerSec": 1.04719755,
+          "tauSec": 0.035
+        }
+      ],
+      "spinDirOverride": 1
+    },
+    {
+      "mountId": "right",
+      "engineRef": "al41f1s_canted",
+      "inletPointOverride": [
+        2.9,
+        1.15,
+        0.55
+      ],
+      "hingePointOverride": [
+        -6.2,
+        1.15,
+        0.08
+      ],
+      "nozzleAxesOverride": [
+        {
+          "name": "canted_right_32deg",
+          "axis": [
+            0.0,
+            0.8480481,
+            0.52991926
+          ],
+          "minRad": -0.26179939,
+          "maxRad": 0.26179939,
+          "maxRateRadPerSec": 1.04719755,
+          "tauSec": 0.035
+        }
+      ],
+      "spinDirOverride": -1
+    }
+  ],
+  "landingGear": {
+    "baseStepDtSec": 0.005,
+    "substepsOnContact": 4,
+    "groundNedZM": 0.0,
+    "maxGroundSpeedMs": 115.0,
+    "contactPredictMarginM": 0.01,
+    "struts": [
+      {
+        "id": "nose",
+        "attachPointM": [
+          5.2,
+          0.0,
+          0.65
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.85,
+        "maxStrokeM": 0.45,
+        "preloadN": 7580.645161,
+        "springStiffnessNPerM": 214784.946237,
+        "springQuadraticNPerM2": 151612.903226,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 11370.967742,
+        "compressionDampingNsPerM": 60645.16129,
+        "compressionQuadraticDampingNs2PerM2": 15161.290323,
+        "reboundDampingNsPerM": 138978.494624,
+        "reboundQuadraticDampingNs2PerM2": 25268.817204,
+        "steerable": true,
+        "maxSteerAngleRad": 0.55850536,
+        "brakeGroup": "none",
+        "tire": {
+          "relaxationLengthLongM": 0.45,
+          "relaxationLengthLatM": 0.45,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.65,
+          "lateralFrictionCoeff": 0.85,
+          "corneringStiffnessPerLoad": 7.5,
+          "bristleStiffnessNPerM": 631720.430108,
+          "bristleDampingNsPerM": 88440.860215,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      },
+      {
+        "id": "main_left",
+        "attachPointM": [
+          -0.95,
+          -2.1,
+          0.65
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.85,
+        "maxStrokeM": 0.4,
+        "preloadN": 20215.053763,
+        "springStiffnessNPerM": 555913.978495,
+        "springQuadraticNPerM2": 454838.709677,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 30322.580645,
+        "compressionDampingNsPerM": 146559.139785,
+        "compressionQuadraticDampingNs2PerM2": 45483.870968,
+        "reboundDampingNsPerM": 341129.032258,
+        "reboundQuadraticDampingNs2PerM2": 63172.043011,
+        "steerable": false,
+        "maxSteerAngleRad": 0.0,
+        "brakeGroup": "left",
+        "tire": {
+          "relaxationLengthLongM": 0.5,
+          "relaxationLengthLatM": 0.5,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.72,
+          "lateralFrictionCoeff": 0.9,
+          "corneringStiffnessPerLoad": 8.0,
+          "bristleStiffnessNPerM": 1137096.774194,
+          "bristleDampingNsPerM": 151612.903226,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      },
+      {
+        "id": "main_right",
+        "attachPointM": [
+          -0.95,
+          2.1,
+          0.65
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.85,
+        "maxStrokeM": 0.4,
+        "preloadN": 20215.053763,
+        "springStiffnessNPerM": 555913.978495,
+        "springQuadraticNPerM2": 454838.709677,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 30322.580645,
+        "compressionDampingNsPerM": 146559.139785,
+        "compressionQuadraticDampingNs2PerM2": 45483.870968,
+        "reboundDampingNsPerM": 341129.032258,
+        "reboundQuadraticDampingNs2PerM2": 63172.043011,
+        "steerable": false,
+        "maxSteerAngleRad": 0.0,
+        "brakeGroup": "right",
+        "tire": {
+          "relaxationLengthLongM": 0.5,
+          "relaxationLengthLatM": 0.5,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.72,
+          "lateralFrictionCoeff": 0.9,
+          "corneringStiffnessPerLoad": 8.0,
+          "bristleStiffnessNPerM": 1137096.774194,
+          "bristleDampingNsPerM": 151612.903226,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      }
+    ]
+  },
+  "imuPosition": [
+    3.0,
+    0.0,
+    -0.2
+  ],
+  "nzLimit": {
+    "positiveG": 9.0,
+    "negativeG": -3.0
+  }
+}

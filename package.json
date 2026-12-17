@@ -13,7 +13,8 @@
     "test:phase1": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase1",
     "test:phase2a": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2a",
     "test:phase2b": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2b",
-    "test:phase2c": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2c"
+    "test:phase2c": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2c",
+    "test:phase2d": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2d"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",

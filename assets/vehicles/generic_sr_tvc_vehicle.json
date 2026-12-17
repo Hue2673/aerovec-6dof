@@ -1,0 +1,171 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "generic_sr_tvc_vehicle",
+  "name": "Generic Short-Range TVC Supersonic Test Vehicle (Illustrative)",
+  "type": "vehicle",
+  "units": "SI",
+  "angleUnit": "rad",
+  "axes": "body",
+  "signConventions": {
+    "deltaE": "trailing_edge_down_positive_negative_Cm",
+    "deltaA": "right_aileron_trailing_edge_up_positive_positive_Cl",
+    "deltaR": "trailing_edge_left_positive_negative_Cn",
+    "moments": "FRD_right_hand_rule"
+  },
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "Generic Educational Short-Range Jet-Vane Supersonic Test Vehicle",
+    "sourceUrl": "scripts/gen-assets/generate_all.py",
+    "license": "Project MIT (educational 6-DOF guidance/autopilot testbed; not modeled after any real weapon)",
+    "sourceSha256": "deterministic-generated-from-script",
+    "transcriptionMethod": "Parametric slender-body Jorgensen + Nielsen aerodynamic model with dual power-on/power-off C_A(M) curves and cruciform jet vanes."
+  },
+  "integrationDtSec": 0.0025,
+  "refGeometry": {
+    "S": 0.01327323,
+    "b": 0.13,
+    "cbar": 0.13,
+    "d": 0.13
+  },
+  "momentRef": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "airframeMass": {
+    "id": "sr_body_structure",
+    "massKg": 57.0,
+    "positionM": [
+      0.15,
+      0.0,
+      0.0
+    ],
+    "inertia": {
+      "ixx": 0.14,
+      "iyy": 38.0,
+      "izz": 38.0,
+      "ixy": 0.0,
+      "ixz": 0.0,
+      "iyz": 0.0
+    }
+  },
+  "propellantMass": {
+    "id": "sr_propellant",
+    "initialMassKg": 28.0,
+    "maxMassKg": 28.0,
+    "positionM": [
+      -0.35,
+      0.0,
+      0.0
+    ],
+    "fullInertia": {
+      "ixx": 0.068,
+      "iyy": 3.85,
+      "izz": 3.85,
+      "ixy": 0.0,
+      "ixz": 0.0,
+      "iyz": 0.0
+    },
+    "emptyCutoffKg": 0.01
+  },
+  "slenderBodyAero": {
+    "baseAreaM2": 0.01327323,
+    "refAreaM2": 0.01327323,
+    "planformAreaM2": 0.34086,
+    "etaCrossflow": 0.68,
+    "bodyCpFromRefM": 0.18,
+    "finSet": {
+      "exposedAreaM2": 0.065,
+      "aspectRatio": 2.2,
+      "halfChordSweepRad": 0.43633231,
+      "cpFromRefM": -1.18,
+      "kWingOnBody": 1.25,
+      "kBodyOnWing": 0.35,
+      "kControlTotal": 1.35,
+      "finControlAreaRatio": 0.45,
+      "rollMomentArmM": 0.16
+    },
+    "machGrid": [
+      0.0,
+      0.6,
+      0.9,
+      1.05,
+      1.3,
+      2.0,
+      3.0,
+      4.0
+    ],
+    "caPowerOn": [
+      0.22,
+      0.24,
+      0.36,
+      0.56,
+      0.48,
+      0.35,
+      0.28,
+      0.24
+    ],
+    "caPowerOff": [
+      0.34,
+      0.38,
+      0.54,
+      0.78,
+      0.66,
+      0.49,
+      0.38,
+      0.32
+    ],
+    "clp": -8.5,
+    "cmq": -420.0,
+    "cnr": -420.0,
+    "vMinMS": 20.0
+  },
+  "finActuators": {
+    "pitch": {
+      "minPos": -0.43633231,
+      "maxPos": 0.43633231,
+      "maxRate": 4.88692191,
+      "tauSec": 0.012,
+      "allowDiscreteFallback": false
+    },
+    "yaw": {
+      "minPos": -0.43633231,
+      "maxPos": 0.43633231,
+      "maxRate": 4.88692191,
+      "tauSec": 0.012,
+      "allowDiscreteFallback": false
+    },
+    "roll": {
+      "minPos": -0.34906585,
+      "maxPos": 0.34906585,
+      "maxRate": 4.88692191,
+      "tauSec": 0.012,
+      "allowDiscreteFallback": false
+    }
+  },
+  "engineRef": "sr_tvc_motor",
+  "trackerSensor": {
+    "fidelityTier": "T1",
+    "fovRad": 0.08726646,
+    "gimbalLimitRad": 1.30899694,
+    "maxTrackRateRadS": 1.04719755,
+    "noiseStdRad": 0.0015,
+    "radomeSlope": -0.015,
+    "lockRangeM": 15000.0,
+    "minBlindRangeM": 40.0
+  },
+  "launchDynamics": {
+    "railLengthM": 2.2,
+    "ejectionImpulseNs": 0.0,
+    "guidanceInhibitSec": 0.25
+  },
+  "imuPosition": [
+    0.42,
+    0.0,
+    0.0
+  ],
+  "nzLimit": {
+    "positiveG": 40.0,
+    "negativeG": -40.0
+  }
+}

@@ -1,0 +1,103 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "mr_glide_motor",
+  "type": "engine",
+  "kind": "solid_rocket",
+  "units": "SI",
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "Generic Medium-Range Dual-Thrust Solid Rocket Motor",
+    "sourceUrl": "scripts/gen-assets/generate_all.py",
+    "license": "Project MIT (generic educational supersonic glide-vehicle motor)",
+    "sourceSha256": "deterministic-generated-from-script",
+    "transcriptionMethod": "Illustrative boost-sustain dual-thrust curve (4.0s boost + 7.0s sustain) with exit area Ae for altitude back-pressure compensation.",
+    "notes": "Generic educational parameter set; not modeled after any real-world weapon."
+  },
+  "Ae": 0.016,
+  "nozzleExitPointM": [
+    -1.82,
+    0.0,
+    0.0
+  ],
+  "thrustLineAngles": {
+    "pitchRad": 0.0,
+    "yawRad": 0.0
+  },
+  "burnTimeSec": 11.0,
+  "initialPropellantMassKg": 72.0,
+  "timeGridSec": [
+    0.0,
+    0.08,
+    3.8,
+    4.1,
+    10.6,
+    11.0
+  ],
+  "seaLevelThrustN": [
+    0.0,
+    28000.0,
+    27200.0,
+    8600.0,
+    8200.0,
+    0.0
+  ],
+  "massFlowRateKgS": [
+    0.0,
+    11.4,
+    11.1,
+    3.6,
+    3.4,
+    0.0
+  ],
+  "propellantSchedule": {
+    "fractionGrid": [
+      0.0,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "cgXM": [
+      -0.45,
+      -0.42,
+      -0.38,
+      -0.34,
+      -0.3
+    ],
+    "cgYM": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "cgZM": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "ixxKgM2": [
+      0.0,
+      0.07,
+      0.14,
+      0.22,
+      0.3
+    ],
+    "iyyKgM2": [
+      0.0,
+      3.6,
+      7.6,
+      11.8,
+      16.4
+    ],
+    "izzKgM2": [
+      0.0,
+      3.6,
+      7.6,
+      11.8,
+      16.4
+    ]
+  }
+}

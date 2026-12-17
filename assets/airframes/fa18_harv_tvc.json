@@ -1,0 +1,386 @@
+{
+  "schemaVersion": "1.0.0",
+  "id": "fa18_harv_tvc",
+  "name": "F/A-18 HARV (NASA TM-107601 Mass/TVCS + Illustrative Aero Table)",
+  "type": "airframe",
+  "units": "SI",
+  "angleUnit": "rad",
+  "axes": "body",
+  "signConventions": {
+    "deltaE": "trailing_edge_down_positive_negative_Cm",
+    "deltaA": "right_aileron_trailing_edge_up_positive_positive_Cl",
+    "deltaR": "trailing_edge_left_positive_negative_Cn",
+    "moments": "FRD_right_hand_rule"
+  },
+  "fidelity": "illustrative",
+  "provenance": {
+    "sourceTitle": "NASA TM-107601 Table 3.3/3.5 Mass, Geometry & TVCS Specs + Illustrative Aero Table (Option A)",
+    "sourceUrl": "https://ntrs.nasa.gov/api/citations/19920024293/downloads/19920024293.txt",
+    "license": "U.S. Government Public Domain (NASA TM-107601) + Project MIT (illustrative aero)",
+    "sourceSha256": "9b656e78b7f19b3940cb243dae8be6fd3c626bd68d18b49d039e97440bfad230",
+    "transcriptionMethod": "Weight (33,310 lb -> 15,109.2 kg), Ixx/Iyy/Izz/Ixz, wing geometry (400 ft^2, 37.42 ft, 11.52 ft), and stabilator/TVCS limits transcribed from NASA TM-107601; aero table explicitly tagged illustrative per Option A."
+  },
+  "integrationDtSec": 0.005,
+  "refGeometry": {
+    "S": 37.161216,
+    "b": 11.405616,
+    "cbar": 3.511296
+  },
+  "momentRef": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "airframeMass": {
+    "id": "fa18_harv_structure",
+    "massKg": 11909.2,
+    "positionM": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "inertia": {
+      "ixx": 30484.0,
+      "iyy": 197466.0,
+      "izz": 222754.0,
+      "ixy": 0.0,
+      "ixz": -4028.0,
+      "iyz": 0.0
+    }
+  },
+  "fuelTanks": [
+    {
+      "id": "harv_fuel_fwd",
+      "initialMassKg": 1600.0,
+      "maxMassKg": 2400.0,
+      "positionM": [
+        1.5,
+        0.0,
+        0.0
+      ],
+      "fullInertia": {
+        "ixx": 350.0,
+        "iyy": 230.0,
+        "izz": 230.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "burnPriority": 1,
+      "emptyCutoffKg": 0.05
+    },
+    {
+      "id": "harv_fuel_aft",
+      "initialMassKg": 1600.0,
+      "maxMassKg": 2400.0,
+      "positionM": [
+        -1.5,
+        0.0,
+        0.0
+      ],
+      "fullInertia": {
+        "ixx": 350.0,
+        "iyy": 230.0,
+        "izz": 230.0,
+        "ixy": 0.0,
+        "ixz": 0.0,
+        "iyz": 0.0
+      },
+      "burnPriority": 1,
+      "emptyCutoffKg": 0.05
+    }
+  ],
+  "hardpoints": [],
+  "aeroTableRefs": {
+    "primary": "fa18_harv_nasa"
+  },
+  "fallback": {
+    "CD90": 1.85,
+    "CNmax": 1.9,
+    "cx0": 0.028,
+    "cyMax": 1.45,
+    "clpSat": -0.38,
+    "cmqSat": -6.0,
+    "cnrSat": -0.34,
+    "vMinMS": 15.0,
+    "cpVsAlpha": [
+      [
+        0.0,
+        -0.05
+      ],
+      [
+        0.61086524,
+        -0.14
+      ],
+      [
+        1.22173048,
+        -0.22
+      ],
+      [
+        1.57079633,
+        -0.26
+      ]
+    ],
+    "strips": [
+      {
+        "pos": [
+          -0.25,
+          -3.1,
+          0.0
+        ],
+        "chord": 3.2,
+        "span": 4.5,
+        "cla": 3.4,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -0.25,
+          3.1,
+          0.0
+        ],
+        "chord": 3.2,
+        "span": 4.5,
+        "cla": 3.4,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -5.2,
+          0.0,
+          0.0
+        ],
+        "chord": 2.0,
+        "span": 5.0,
+        "cla": 3.1,
+        "normalAxis": "z"
+      },
+      {
+        "pos": [
+          -4.8,
+          -1.1,
+          -1.5
+        ],
+        "chord": 2.0,
+        "span": 2.5,
+        "cla": 2.7,
+        "normalAxis": "y"
+      },
+      {
+        "pos": [
+          -4.8,
+          1.1,
+          -1.5
+        ],
+        "chord": 2.0,
+        "span": 2.5,
+        "cla": 2.7,
+        "normalAxis": "y"
+      }
+    ]
+  },
+  "groundEffect": {
+    "e": 0.8,
+    "AR": 3.5,
+    "kDownwash": 0.09,
+    "etaMin": 0.15,
+    "alphaStallStartRad": 0.26179939,
+    "alphaStallFullRad": 0.45378561
+  },
+  "actuators": {
+    "elevator": {
+      "minPos": -0.41887902,
+      "maxPos": 0.18325957,
+      "maxRate": 0.6981317,
+      "tauSec": 0.045,
+      "allowDiscreteFallback": false
+    },
+    "aileron": {
+      "minPos": -0.43633231,
+      "maxPos": 0.43633231,
+      "maxRate": 1.74532925,
+      "tauSec": 0.04,
+      "allowDiscreteFallback": false
+    },
+    "rudder": {
+      "minPos": -0.52359878,
+      "maxPos": 0.52359878,
+      "maxRate": 1.06465084,
+      "tauSec": 0.045,
+      "allowDiscreteFallback": false
+    }
+  },
+  "engines": [
+    {
+      "mountId": "left",
+      "engineRef": "f404_harv_vanes",
+      "inletPointOverride": [
+        2.65,
+        -0.95,
+        0.25
+      ],
+      "hingePointOverride": [
+        -5.45,
+        -0.68,
+        0.05
+      ],
+      "spinDirOverride": 1
+    },
+    {
+      "mountId": "right",
+      "engineRef": "f404_harv_vanes",
+      "inletPointOverride": [
+        2.65,
+        0.95,
+        0.25
+      ],
+      "hingePointOverride": [
+        -5.45,
+        0.68,
+        0.05
+      ],
+      "spinDirOverride": -1
+    }
+  ],
+  "landingGear": {
+    "baseStepDtSec": 0.005,
+    "substepsOnContact": 4,
+    "groundNedZM": 0.0,
+    "maxGroundSpeedMs": 115.0,
+    "contactPredictMarginM": 0.01,
+    "struts": [
+      {
+        "id": "nose",
+        "attachPointM": [
+          4.4,
+          0.0,
+          0.55
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.65,
+        "maxStrokeM": 0.45,
+        "preloadN": 4873.935484,
+        "springStiffnessNPerM": 138094.83871,
+        "springQuadraticNPerM2": 97478.709677,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 7310.903226,
+        "compressionDampingNsPerM": 38991.483871,
+        "compressionQuadraticDampingNs2PerM2": 9747.870968,
+        "reboundDampingNsPerM": 89355.483871,
+        "reboundQuadraticDampingNs2PerM2": 16246.451613,
+        "steerable": true,
+        "maxSteerAngleRad": 0.55850536,
+        "brakeGroup": "none",
+        "tire": {
+          "relaxationLengthLongM": 0.45,
+          "relaxationLengthLatM": 0.45,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.65,
+          "lateralFrictionCoeff": 0.85,
+          "corneringStiffnessPerLoad": 7.5,
+          "bristleStiffnessNPerM": 406161.290323,
+          "bristleDampingNsPerM": 56862.580645,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      },
+      {
+        "id": "main_left",
+        "attachPointM": [
+          -0.75,
+          -1.55,
+          0.55
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.65,
+        "maxStrokeM": 0.4,
+        "preloadN": 12997.16129,
+        "springStiffnessNPerM": 357421.935484,
+        "springQuadraticNPerM2": 292436.129032,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 19495.741935,
+        "compressionDampingNsPerM": 94229.419355,
+        "compressionQuadraticDampingNs2PerM2": 29243.612903,
+        "reboundDampingNsPerM": 219327.096774,
+        "reboundQuadraticDampingNs2PerM2": 40616.129032,
+        "steerable": false,
+        "maxSteerAngleRad": 0.0,
+        "brakeGroup": "left",
+        "tire": {
+          "relaxationLengthLongM": 0.5,
+          "relaxationLengthLatM": 0.5,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.72,
+          "lateralFrictionCoeff": 0.9,
+          "corneringStiffnessPerLoad": 8.0,
+          "bristleStiffnessNPerM": 731090.322581,
+          "bristleDampingNsPerM": 97478.709677,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      },
+      {
+        "id": "main_right",
+        "attachPointM": [
+          -0.75,
+          1.55,
+          0.55
+        ],
+        "strutAxisBody": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "uncompressedLengthM": 1.65,
+        "maxStrokeM": 0.4,
+        "preloadN": 12997.16129,
+        "springStiffnessNPerM": 357421.935484,
+        "springQuadraticNPerM2": 292436.129032,
+        "gasCompressionRatio": 0.45,
+        "gasPolytropicIndex": 1.2,
+        "gasReferenceForceN": 19495.741935,
+        "compressionDampingNsPerM": 94229.419355,
+        "compressionQuadraticDampingNs2PerM2": 29243.612903,
+        "reboundDampingNsPerM": 219327.096774,
+        "reboundQuadraticDampingNs2PerM2": 40616.129032,
+        "steerable": false,
+        "maxSteerAngleRad": 0.0,
+        "brakeGroup": "right",
+        "tire": {
+          "relaxationLengthLongM": 0.5,
+          "relaxationLengthLatM": 0.5,
+          "rollingFrictionCoeff": 0.02,
+          "brakeFrictionCoeff": 0.72,
+          "lateralFrictionCoeff": 0.9,
+          "corneringStiffnessPerLoad": 8.0,
+          "bristleStiffnessNPerM": 731090.322581,
+          "bristleDampingNsPerM": 97478.709677,
+          "lowSpeedTransitionMs": 0.04,
+          "bristleEngageSpeedMs": 0.015,
+          "airborneDecayTauSec": 0.05
+        }
+      }
+    ]
+  },
+  "imuPosition": [
+    2.3,
+    0.0,
+    -0.2
+  ],
+  "nzLimit": {
+    "positiveG": 7.5,
+    "negativeG": -3.0
+  }
+}
