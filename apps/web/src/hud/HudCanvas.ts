@@ -116,6 +116,7 @@ export class HudCanvas {
   private height = 720;
   private dpr = 1;
   private visible = true;
+  private touchControlsActive = false;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -132,6 +133,10 @@ export class HudCanvas {
     if (!visible) {
       this.ctx.clearRect(0, 0, this.width, this.height);
     }
+  }
+
+  public setTouchControlsActive(active: boolean): void {
+    this.touchControlsActive = active;
   }
 
   public resize(cssWidth: number, cssHeight: number): void {
@@ -386,24 +391,51 @@ export class HudCanvas {
     ctx.stroke();
     ctx.restore();
 
-    // ==================== 5. 左下 TVC 矢量偏转与推进/燃油仪 ====================
-    const botY = H - (compact ? 64 : 84);
-    this.drawTvcAndPropulsionWidget(
-      ctx,
-      compact ? 14 : 24,
-      botY,
-      frame,
-      meta,
-      throttle,
-      abLit,
-      thrustKn,
-      fuelKg,
-      fuelMaxKg,
-      compact
-    );
+    // ==================== 5 & 6. 底部 TVC 与挂弹卡片（触控双摇杆开启时自动避让零重叠） ====================
+    const tvcW = compact ? 182 : 216;
+    const storesW = compact ? 162 : 192;
+    let botY = H - (compact ? 64 : 84);
+    let tvcX = compact ? 14 : 24;
+    let storesX = W - storesW - (compact ? 14 : 24);
 
-    // ==================== 6. 右下挂弹与验证弹实时状态 ====================
-    this.drawStoresWidget(ctx, W - (compact ? 176 : 216), botY, frame, meta, compact);
+    if (this.touchControlsActive) {
+      const joySafe = compact ? 136 : 168;
+      if (W - joySafe * 2 >= tvcW + storesW + 14) {
+        // 横屏宽裕空间：向内收进双摇杆之间的底部安全带，零遮挡
+        tvcX = joySafe;
+        storesX = W - joySafe - storesW;
+        this.drawTvcAndPropulsionWidget(
+          ctx,
+          tvcX,
+          botY,
+          frame,
+          meta,
+          throttle,
+          abLit,
+          thrustKn,
+          fuelKg,
+          fuelMaxKg,
+          compact
+        );
+        this.drawStoresWidget(ctx, storesX, botY, frame, meta, compact);
+      }
+      // 窄分栏（手机横屏同时展开右侧工作台时）省略底部大卡片，防止与空速/高度框或双摇杆重叠
+    } else {
+      this.drawTvcAndPropulsionWidget(
+        ctx,
+        tvcX,
+        botY,
+        frame,
+        meta,
+        throttle,
+        abLit,
+        thrustKn,
+        fuelKg,
+        fuelMaxKg,
+        compact
+      );
+      this.drawStoresWidget(ctx, storesX, botY, frame, meta, compact);
+    }
 
     ctx.restore();
   }

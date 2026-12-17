@@ -646,6 +646,17 @@ export class FlightScene {
         renderer.domElement.style.width = '100%';
         renderer.domElement.style.height = '100%';
         renderer.domElement.style.display = 'block';
+        renderer.domElement.addEventListener('webglcontextlost', (ev) => {
+          ev.preventDefault();
+          if (renderer) {
+            renderer.domElement.style.display = 'none';
+          }
+        });
+        renderer.domElement.addEventListener('webglcontextrestored', () => {
+          if (renderer) {
+            renderer.domElement.style.display = 'block';
+          }
+        });
         container.appendChild(renderer.domElement);
       }
     } catch {

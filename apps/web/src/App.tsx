@@ -1,6 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { GearControlInput } from '@aerovec/core';
 import type { FighterFcsMode, FighterPilotCommand } from '@aerovec/core/fcs';
+import {
+  TouchJoystickOverlay,
+  type TouchJoystickOutput
+} from './controls/TouchJoystickOverlay.js';
+import { useFullscreenLandscape } from './controls/useFullscreenLandscape.js';
 import { FcsWorkbench } from './editor/FcsWorkbench.js';
 import { HudCanvas } from './hud/HudCanvas.js';
 import {
@@ -91,6 +96,10 @@ interface DebugBridge {
     maxHudMs: number;
     maxOscMs: number;
     maxSnapshotMs: number;
+    touchControlsVisible: boolean;
+    isFullscreen: boolean;
+    isPortrait: boolean;
+    pilotCommand: FighterPilotCommand;
   };
   resetPerfCounters: () => void;
 }
@@ -101,8 +110,22 @@ declare global {
   }
 }
 
+function detectMobileOrTouch(): boolean {
+  if (typeof window === 'undefined') return false;
+  const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const hasTouch = 'ontouchstart' in window || (navigator.maxTouchPoints ?? 0) > 0;
+  return coarse || hasTouch || window.innerWidth <= 980 || window.innerHeight <= 520;
+}
+
 export const App: React.FC = () => {
   const isCompactInitial = typeof window !== 'undefined' && (window.innerWidth < 1024 || window.innerHeight < 520);
+  const {
+    isFullscreen,
+    isPortrait,
+    fullscreenSupported,
+    enterFullscreenLandscape,
+    toggleFullscreen
+  } = useFullscreenLandscape();
 
   const [scenarioId, setScenarioId] = useState<ScenarioId>('f16_combat_cruise');
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase');
@@ -111,6 +134,9 @@ export const App: React.FC = () => {
   const [oscGroup, setOscGroup] = useState<OscChannelGroup>('attitude_loads');
   const [paused, setPaused] = useState<boolean>(false);
   const [hudVisible, setHudVisible] = useState<boolean>(true);
+  const [touchControlsVisible, setTouchControlsVisible] = useState<boolean>(detectMobileOrTouch);
+  const [touchUserOverridden, setTouchUserOverridden] = useState<boolean>(false);
+  const [portraitDismissed, setPortraitDismissed] = useState<boolean>(false);
   const [enableDryden, setEnableDryden] = useState<boolean>(true);
   const [noisySensors, setNoisySensors] = useState<boolean>(false);
 
@@ -153,6 +179,9 @@ export const App: React.FC = () => {
   const cameraRef = useRef<CameraMode>(cameraMode);
   const dockOpenRef = useRef<boolean>(dockOpen);
   const dockTabRef = useRef<DockTab>(dockTab);
+  const touchVisibleRef = useRef<boolean>(touchControlsVisible);
+  const fullscreenRef = useRef<boolean>(isFullscreen);
+  const portraitRef = useRef<boolean>(isPortrait);
   const lastSnapRef = useRef<number>(0);
   const perfRef = useRef({
     longTaskCount: 0,
@@ -169,6 +198,9 @@ export const App: React.FC = () => {
   cameraRef.current = cameraMode;
   dockOpenRef.current = dockOpen;
   dockTabRef.current = dockTab;
+  touchVisibleRef.current = touchControlsVisible;
+  fullscreenRef.current = isFullscreen;
+  portraitRef.current = isPortrait;
 
   const scenarioDesc = useMemo(() => SCENARIO_MAP[scenarioId], [scenarioId]);
 
@@ -189,6 +221,32 @@ export const App: React.FC = () => {
       return next;
     });
   }, []);
+
+  const handleTouchJoystickInput = useCallback(
+    (patch: TouchJoystickOutput) => {
+      const nextPilot: FighterPilotCommand = {
+        ...pilotRef.current,
+        ...(patch.throttle !== undefined ? { throttle: patch.throttle } : {}),
+        ...(patch.yawPedal !== undefined ? { yawPedal: patch.yawPedal } : {}),
+        ...(patch.pitchStick !== undefined ? { pitchStick: patch.pitchStick } : {}),
+        ...(patch.rollStick !== undefined ? { rollStick: patch.rollStick } : {})
+      };
+      pilotRef.current = nextPilot;
+      clientRef.current?.setPilotCommand(nextPilot);
+      setPilotCmd(nextPilot);
+
+      if (patch.yawPedal !== undefined) {
+        const nextGear: GearControlInput = {
+          ...gearRef.current,
+          noseSteerCmd: patch.yawPedal
+        };
+        gearRef.current = nextGear;
+        clientRef.current?.setGearControl(nextGear);
+        setGearCtrl(nextGear);
+      }
+    },
+    []
+  );
 
   // 长任务性能观测器（用于 4x CPU 节流验收门禁）
   useEffect(() => {
@@ -366,7 +424,11 @@ export const App: React.FC = () => {
           maxSceneMs: Number(perfRef.current.maxSceneMs.toFixed(2)),
           maxHudMs: Number(perfRef.current.maxHudMs.toFixed(2)),
           maxOscMs: Number(perfRef.current.maxOscMs.toFixed(2)),
-          maxSnapshotMs: Number(perfRef.current.maxSnapshotMs.toFixed(2))
+          maxSnapshotMs: Number(perfRef.current.maxSnapshotMs.toFixed(2)),
+          touchControlsVisible: touchVisibleRef.current,
+          isFullscreen: fullscreenRef.current,
+          isPortrait: portraitRef.current,
+          pilotCommand: pilotRef.current
         };
       },
       resetPerfCounters: () => {
@@ -434,6 +496,32 @@ export const App: React.FC = () => {
   useEffect(() => {
     hudRef.current?.setVisible(hudVisible);
   }, [hudVisible]);
+
+  useEffect(() => {
+    hudRef.current?.setTouchControlsActive(touchControlsVisible);
+  }, [touchControlsVisible]);
+
+  // 视口变化时自动适配手机/平板默认开启摇杆并在进入紧凑视口时收起侧边栏保持全幅视景
+  useEffect(() => {
+    const onResize = () => {
+      const compactNow = window.innerWidth < 1024 || window.innerHeight < 520;
+      if (compactNow) {
+        setDockOpen(false);
+      }
+      if (!touchUserOverridden) {
+        setTouchControlsVisible(detectMobileOrTouch());
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [touchUserOverridden]);
+
+  // 切回横屏时重置竖屏提醒关闭标记
+  useEffect(() => {
+    if (!isPortrait) {
+      setPortraitDismissed(false);
+    }
+  }, [isPortrait]);
 
   // 键盘飞行控制（避免干扰 CodeMirror 编辑）
   useEffect(() => {
@@ -629,6 +717,28 @@ export const App: React.FC = () => {
         <div className="top-group">
           <button
             type="button"
+            className={`top-btn ${touchControlsVisible ? 'is-active' : ''}`}
+            data-testid="btn-toggle-joystick"
+            onClick={() => {
+              setTouchUserOverridden(true);
+              setTouchControlsVisible((v) => !v);
+            }}
+          >
+            摇杆
+          </button>
+          <button
+            type="button"
+            className={`top-btn ${isFullscreen ? 'is-active' : ''}`}
+            data-testid="btn-fullscreen"
+            disabled={!fullscreenSupported}
+            onClick={() => {
+              void toggleFullscreen();
+            }}
+          >
+            {isFullscreen ? '退全屏' : '全屏'}
+          </button>
+          <button
+            type="button"
             className={`top-btn ${hudVisible ? 'is-active' : ''}`}
             data-testid="btn-toggle-hud"
             onClick={() => setHudVisible((v) => !v)}
@@ -675,6 +785,46 @@ export const App: React.FC = () => {
           <div className="hotkey-hint">
             W/S 俯仰 · A/D 滚转 · Q/E 偏航 · +/- 油门 · Space 发射 · G 起落架 · 1-4 视角
           </div>
+
+          <TouchJoystickOverlay
+            visible={touchControlsVisible}
+            throttle={pilotCmd.throttle}
+            pitchStick={pilotCmd.pitchStick}
+            rollStick={pilotCmd.rollStick}
+            yawPedal={pilotCmd.yawPedal}
+            onControlInput={handleTouchJoystickInput}
+          />
+
+          {isPortrait && !portraitDismissed && (
+            <div className="portrait-prompt-overlay" data-testid="portrait-prompt" role="dialog" aria-label="横屏操控提示">
+              <div className="portrait-prompt-card">
+                <div className="portrait-prompt-icon" aria-hidden="true">⟲</div>
+                <h3>推荐横屏全屏飞行</h3>
+                <p>双摇杆矢量飞控、平显 HUD 与实时示波器均按横屏布局设计，建议一键切换横屏全屏操控。</p>
+                <div className="portrait-prompt-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    data-testid="btn-enter-landscape-fs"
+                    onClick={() => {
+                      void enterFullscreenLandscape();
+                      setPortraitDismissed(true);
+                    }}
+                  >
+                    一键全屏横屏
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    data-testid="btn-dismiss-portrait"
+                    onClick={() => setPortraitDismissed(true)}
+                  >
+                    暂以竖屏继续
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {alert && (
             <div className={`alert-banner alert-${alert.level}`} data-testid="sim-alert" role="alert">

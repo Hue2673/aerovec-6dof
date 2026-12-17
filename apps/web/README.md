@@ -13,3 +13,4 @@
 - [`src/hud/HudCanvas.ts`](./src/hud/HudCanvas.ts): 绕过 React 60Hz 重渲染的原生 Canvas 2D 平显 HUD（俯仰梯、FPM、空速/马赫/高度/过载/迎角/侧滑、TVC 矢量指示、燃油挂弹状态及 `SYNTHETIC`/`ILLUSTRATIVE` 保真度徽标）。
 - [`src/hud/OscilloscopeCanvas.ts`](./src/hud/OscilloscopeCanvas.ts): 零分配环形缓冲多通道示波器（迎角过载 / 三轴角速率 / 舵面与 TVC / 气动分项账本 `w`、表系数与兜底系数，含逐样本保真度来源色带）。
 - [`src/editor/FcsWorkbench.tsx`](./src/editor/FcsWorkbench.tsx): CodeMirror 6（One Dark + TS/JS 语法高亮）在线飞控热重载台，支持预设模板、无重置热重载、行号诊断与一键死循环看门狗压测。
+- [`src/controls/TouchJoystickOverlay.tsx`](./src/controls/TouchJoystickOverlay.tsx) & [`src/controls/useFullscreenLandscape.ts`](./src/controls/useFullscreenLandscape.ts): 移动端多点触控双摇杆（左杆油门保持 + 偏航回中、右杆俯仰滚转回中，并与 HUD 安全区自动避让）及一键全屏与默认横屏锁定支持。
