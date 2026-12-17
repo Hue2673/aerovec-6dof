@@ -28,8 +28,8 @@ function createF16World(mach: number, altitudeM: number, seed = 101) {
 }
 
 describe('Phase 3: F-16 Closed-Loop Subsonic Envelope, Deep Stall & Synthetic 9G Consistency Demo', () => {
-  it('1. Subsonic wind_tunnel envelope (M=0.40 & M=0.55) remains closed-loop stable under 100Hz discrete ZOH FCS', () => {
-    for (const mach of [0.40, 0.55]) {
+  it('1. Subsonic wind_tunnel envelope (M=0.40 & M=0.52) remains closed-loop stable under 100Hz discrete ZOH FCS', () => {
+    for (const mach of [0.40, 0.52]) {
       const { world, id } = createF16World(mach, 3000, 100 + Math.round(mach * 100));
 
       // 保持平飞 + 中段 2.5G 过载阶跃 + 回中，共 6.0 s

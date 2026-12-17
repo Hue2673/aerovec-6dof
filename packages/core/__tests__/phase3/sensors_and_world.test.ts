@@ -208,17 +208,17 @@ describe('Phase 3: Sensors, 400Hz Multi-Rate World, Store Separation & Cubic Her
       engineAsset: srMot
     });
 
-    const massBefore = world.getFighterMassKg(fighterId);
     // 先推进 20 个 400Hz 主拍（0.05 s）：战机推进 10 次（200Hz），挂弹未分离不独立推进
     for (let i = 0; i < 20; i++) {
       world.stepMasterTick();
     }
     expect(world.getFighterStepCount(fighterId)).toBe(10);
 
-    // 执行挂载分离
+    // 在分离瞬间前后采样载机质量（隔离前 0.05 s 涡扇真实油耗，纯测 85.0 kg 挂弹剥离）
+    const massBefore = world.getFighterMassKg(fighterId);
     const sep = world.releaseVehicle(vehId);
     const massAfter = world.getFighterMassKg(fighterId);
-    expect(massBefore - massAfter).toBeCloseTo(85.0, 3);
+    expect(massBefore - massAfter).toBeCloseTo(85.0, 6);
     // 验证分离速度精确包含载机 w × r_pylon（右翼尖 y = +4.57m，滚转 p > 0 带来明显 +Z 向下速度分量）
     expect(sep.leverVelocityDeltaBodyMS[2]!).toBeGreaterThan(0.5);
     expect(sep.guidanceInhibitUntilSec).toBeGreaterThan(sep.releaseTimeSec);

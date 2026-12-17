@@ -141,6 +141,7 @@ export interface AddFighterOptions {
   readonly initialAltitudeM: number;
   readonly initialPosNedM?: readonly [number, number, number];
   readonly initialHeadingRad?: number;
+  readonly initialAlphaRad?: number;
   readonly initialOmegaBodyRadS?: readonly [number, number, number];
   /** 是否使用 LM 自动求解平飞初始配平 */
   readonly autoTrim?: boolean;
@@ -505,7 +506,7 @@ export class SimulationWorld {
     const heading = opts.initialHeadingRad ?? 0;
 
     // 默认初始平飞状态
-    let alphaInit = 0.04;
+    let alphaInit = opts.initialAlphaRad ?? 0.04;
     let throttleInit = 0.45;
     let deltaEInit = -0.02;
 
@@ -518,7 +519,7 @@ export class SimulationWorld {
         opts.initialAltitudeM
       );
       if (trimSol) {
-        alphaInit = trimSol.alphaRad;
+        alphaInit = opts.initialAlphaRad ?? trimSol.alphaRad;
         throttleInit = trimSol.throttle;
         deltaEInit = trimSol.deltaERad;
       }

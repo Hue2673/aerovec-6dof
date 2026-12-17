@@ -235,6 +235,6 @@ describe('Phase 3: Generic Supersonic Vehicles Multi-Stage Guidance & 20-Seed Th
     });
     worldReplay.advanceSeconds(2.0);
     expect(worldReplay.getVehicleTelemetry(replayId).normalAccelG).toBe(seed1TraceFirst);
-    expect(new SeededPRNG(1).next()).toBe(new SeededPRNG(1).next());
+    expect(new SeededPRNG(1).nextUniform()).toBe(new SeededPRNG(1).nextUniform());
   });
 });
