@@ -11,7 +11,9 @@
     "typecheck": "node ./node_modules/typescript/bin/tsc -b packages/core",
     "test": "node ./node_modules/vitest/vitest.mjs run",
     "test:phase1": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase1",
-    "test:phase2a": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2a"
+    "test:phase2a": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2a",
+    "test:phase2b": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2b",
+    "test:phase2c": "node ./node_modules/vitest/vitest.mjs run packages/core/__tests__/phase2c"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
