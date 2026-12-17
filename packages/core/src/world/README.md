@@ -1,0 +1,9 @@
+# `packages/core/src/world/`
+
+400Hz 多速率主时钟仿真世界、挂载分离动力学与三次 Hermite 最近接近点（CPA）求解器。
+
+## 模块清单
+
+- [`HermiteCPA.ts`](./HermiteCPA.ts): 步内三次 Hermite 矢量曲线构造与 16 区间初筛 + 解析牛顿-二分混合 CPA 求解器 `solveCubicHermiteCPA`（精度 $< 10^{-12}\text{ m}$）。
+- [`SimulationWorld.ts`](./SimulationWorld.ts): 多速率仿真引擎（400Hz 主时钟调度 400Hz 验证弹与 200Hz 战机；接地自动切换 $N\times 200\text{Hz}$ 固定子步长；严格连续/离散状态分离与 ZOH；挂点质量与外挂阻力剥离及 $\vec{\omega}\times\vec{r}$ 杆臂分离速度继承；确定性 Dryden 湍流）。
+- [`index.ts`](./index.ts): 统一出口。
