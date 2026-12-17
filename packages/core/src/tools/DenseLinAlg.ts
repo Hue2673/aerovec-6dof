@@ -347,6 +347,12 @@ export function computeRealEigenvalues(A: Float64Array, n: number): ComplexNumbe
  */
 export function computeSymmetricEigenvaluesJacobi(A: Float64Array, n: number): Float64Array {
   const S = new Float64Array(A);
+  let maxDiag = 0;
+  for (let i = 0; i < n; i++) {
+    const d = Math.abs(S[i * n + i]!);
+    if (d > maxDiag) maxDiag = d;
+  }
+  const offTol = 1e-15 * Math.max(1, maxDiag);
   const maxSweeps = 100 * n * n + 50;
 
   for (let sweep = 0; sweep < maxSweeps; sweep++) {
@@ -363,7 +369,7 @@ export function computeSymmetricEigenvaluesJacobi(A: Float64Array, n: number): F
         }
       }
     }
-    if (maxOff <= 1e-15) break;
+    if (maxOff <= offTol) break;
 
     const app = S[p * n + p]!;
     const aqq = S[q * n + q]!;
@@ -399,6 +405,8 @@ export function computeSymmetricEigenvaluesJacobi(A: Float64Array, n: number): F
 
 /**
  * 计算任意 m×n 矩阵 B 的奇异值列表（降序）及数值秩。
+ * 采用单边 Jacobi SVD（直接对缩放后的 B 或 B^T 做列正交旋转，不形成 B^T B），
+ * 避免法方程平方条件数导致的零奇异值精度损失（满机器精度 ~1e-15）。
  */
 export function computeSingularValuesAndRank(
   B: Float64Array,
@@ -409,41 +417,91 @@ export function computeSingularValuesAndRank(
   const k = Math.min(rows, cols);
   if (k === 0) return { singularValues: new Float64Array(0), rank: 0 };
 
-  const gram = new Float64Array(k * k);
-  if (rows >= cols) {
-    // Gram = B^T * B (cols × cols)
-    for (let i = 0; i < cols; i++) {
-      for (let j = i; j < cols; j++) {
-        let sum = 0;
-        for (let r = 0; r < rows; r++) {
-          sum += B[r * cols + i]! * B[r * cols + j]!;
-        }
-        gram[i * cols + j] = sum;
-        gram[j * cols + i] = sum;
+  let maxAbs = 0;
+  for (let i = 0; i < rows * cols; i++) {
+    const a = Math.abs(B[i]!);
+    if (a > maxAbs) maxAbs = a;
+  }
+  if (maxAbs === 0) {
+    return { singularValues: new Float64Array(k), rank: 0 };
+  }
+
+  // 构造 m >= n 的工作矩阵 W（按列主序存储 col * m + row 以利于列正交旋转）
+  const transpose = rows < cols;
+  const m = transpose ? cols : rows;
+  const n = transpose ? rows : cols;
+  const W = new Float64Array(m * n);
+  const invScale = 1 / maxAbs;
+  if (!transpose) {
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        W[c * m + r] = B[r * cols + c]! * invScale;
       }
     }
   } else {
-    // Gram = B * B^T (rows × rows)
-    for (let i = 0; i < rows; i++) {
-      for (let j = i; j < rows; j++) {
-        let sum = 0;
-        for (let c = 0; c < cols; c++) {
-          sum += B[i * cols + c]! * B[j * cols + c]!;
-        }
-        gram[i * rows + j] = sum;
-        gram[j * rows + i] = sum;
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        W[r * m + c] = B[r * cols + c]! * invScale;
       }
     }
   }
 
-  const eigs = computeSymmetricEigenvaluesJacobi(gram, k);
-  const sv = new Float64Array(k);
-  for (let i = 0; i < k; i++) {
-    sv[i] = eigs[i]! > 0 ? Math.sqrt(eigs[i]!) : 0;
+  // 单边 Jacobi 列正交化（Hestenes 方法）
+  const maxSweeps = 40;
+  for (let sweep = 0; sweep < maxSweeps; sweep++) {
+    let rotated = false;
+    for (let p = 0; p < n - 1; p++) {
+      for (let q = p + 1; q < n; q++) {
+        let alpha = 0;
+        let beta = 0;
+        let gamma = 0;
+        const pOff = p * m;
+        const qOff = q * m;
+        for (let i = 0; i < m; i++) {
+          const wp = W[pOff + i]!;
+          const wq = W[qOff + i]!;
+          alpha += wp * wp;
+          beta += wq * wq;
+          gamma += wp * wq;
+        }
+        const denom = Math.sqrt(alpha * beta);
+        if (denom <= 1e-30 || Math.abs(gamma) <= 1e-15 * denom) continue;
+
+        rotated = true;
+        const zeta = (beta - alpha) / (2 * gamma);
+        const t =
+          zeta >= 0
+            ? 1 / (zeta + Math.sqrt(1 + zeta * zeta))
+            : -1 / (-zeta + Math.sqrt(1 + zeta * zeta));
+        const c = 1 / Math.sqrt(1 + t * t);
+        const s = t * c;
+
+        for (let i = 0; i < m; i++) {
+          const wp = W[pOff + i]!;
+          const wq = W[qOff + i]!;
+          W[pOff + i] = c * wp - s * wq;
+          W[qOff + i] = s * wp + c * wq;
+        }
+      }
+    }
+    if (!rotated) break;
   }
+
+  const sv = new Float64Array(n);
+  for (let c = 0; c < n; c++) {
+    let normSq = 0;
+    const cOff = c * m;
+    for (let i = 0; i < m; i++) {
+      const v = W[cOff + i]!;
+      normSq += v * v;
+    }
+    sv[c] = Math.sqrt(normSq) * maxAbs;
+  }
+  sv.sort((a, b) => b - a);
+
   const threshold = Math.max(1e-15, (sv[0] ?? 0) * relTol);
   let rank = 0;
-  for (let i = 0; i < k; i++) {
+  for (let i = 0; i < n; i++) {
     if (sv[i]! > threshold) rank++;
   }
   return { singularValues: sv, rank };
