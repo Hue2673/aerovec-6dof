@@ -6,9 +6,11 @@ import {
   CanvasTexture,
   Color,
   CylinderGeometry,
-  DoubleSide,
   ExtrudeGeometry,
+  FrontSide,
   Group,
+  LinearFilter,
+  LinearMipmapLinearFilter,
   Matrix3,
   Matrix4,
   Mesh,
@@ -22,6 +24,21 @@ import {
   type ExtrudeGeometryOptions
 } from 'three';
 import type { AirframeKind } from '../scenarios/scenarioCatalog.js';
+
+/**
+ * 轻量算术单 Pass ACES Filmic 色调映射（Narkowicz 2015 拟合曲线）：
+ * 零额外 RenderTarget、零多 Pass 带宽开销，平滑压缩高光与尾焰峰值，彻底根除纯白硬裁切。
+ */
+export const ACES_TONEMAP_GLSL = `
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+`;
 
 export interface StaticGeoPart {
   readonly geometry: BufferGeometry;
@@ -452,93 +469,198 @@ function createBubbleCanopyGeo(rx: number, ry: number, length: number): BufferGe
 }
 
 /**
- * 256x256 军工蒙皮面板细节纹理（细铆钉线 + 检修口盖 + 褪色做旧污迹，供单 Pass 着色器叠加）
+ * 512x512 高清军工蒙皮面板细节纹理（清晰蒙皮拼缝 + 检修口盖 + 铆钉点阵 + 低可视战术迷彩/编号 + 柔和气流渍）
+ * 开启三线性过滤与各向异性过滤，消除低仰角掠射模糊。
  */
-export function createAirframePanelTexture(kind: AirframeKind): CanvasTexture | null {
+export function createAirframePanelTexture(
+  kind: AirframeKind,
+  maxAnisotropy = 4
+): CanvasTexture | null {
   if (typeof document === 'undefined') return null;
+  const size = 512;
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
+  canvas.width = size;
+  canvas.height = size;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  // 基准中性亮灰（与顶点色相乘，不破坏分色同时提供精细金属蒙皮褪色层次）
-  ctx.fillStyle = '#e5e9ee';
-  ctx.fillRect(0, 0, 256, 256);
+  // 基准中性亮灰（与顶点色相乘，保留机身各部位精准分色并凸显清晰蒙皮层次）
+  ctx.fillStyle = '#e7ebf0';
+  ctx.fillRect(0, 0, size, size);
 
-  // 蒙皮面板色差块（模拟真实空军服役机蒙皮褪色与重涂补丁）
+  // 1. 蒙皮面板色差块（服役战机细微褪色与维护重涂补丁）
   let seed = kind === 'f16' ? 104729 : kind === 'fa18_harv' ? 224737 : 350377;
   const nextRand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     return seed / 4294967296;
   };
-  for (let i = 0; i < 36; i++) {
-    const x = Math.floor(nextRand() * 8) * 32;
-    const y = Math.floor(nextRand() * 8) * 32;
-    const w = (1 + Math.floor(nextRand() * 3)) * 32;
-    const h = (1 + Math.floor(nextRand() * 2)) * 32;
-    const shade = 212 + Math.floor(nextRand() * 34);
-    ctx.fillStyle = `rgb(${shade}, ${shade + 3}, ${shade + 6})`;
+  for (let i = 0; i < 48; i++) {
+    const x = Math.floor(nextRand() * 16) * 32;
+    const y = Math.floor(nextRand() * 16) * 32;
+    const w = (1 + Math.floor(nextRand() * 4)) * 32;
+    const h = (1 + Math.floor(nextRand() * 3)) * 32;
+    const shade = kind === 'fa18_harv' ? 228 + Math.floor(nextRand() * 22) : 210 + Math.floor(nextRand() * 34);
+    ctx.fillStyle = `rgb(${shade}, ${shade + 3}, ${shade + 7})`;
     ctx.fillRect(x, y, w, h);
   }
 
-  // Su-35 专属低可视碎裂迷彩暗块叠加
+  // 2. 机型专属清晰边缘涂装迷彩与战术标识
   if (kind === 'su35') {
-    ctx.fillStyle = 'rgba(130, 152, 174, 0.28)';
+    // Su-35S 经典冷蓝灰锐利边缘碎裂迷彩（多色块清晰分界，零模糊灰斑）
+    ctx.fillStyle = 'rgba(116, 144, 172, 0.42)';
     ctx.beginPath();
-    ctx.moveTo(0, 24);
-    ctx.lineTo(118, 0);
-    ctx.lineTo(156, 94);
-    ctx.lineTo(42, 138);
+    ctx.moveTo(0, 40);
+    ctx.lineTo(188, 0);
+    ctx.lineTo(252, 148);
+    ctx.lineTo(74, 214);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = 'rgba(92, 114, 134, 0.26)';
+
+    ctx.fillStyle = 'rgba(72, 98, 124, 0.38)';
     ctx.beginPath();
-    ctx.moveTo(132, 112);
-    ctx.lineTo(256, 78);
-    ctx.lineTo(256, 204);
-    ctx.lineTo(112, 232);
+    ctx.moveTo(232, 186);
+    ctx.lineTo(486, 118);
+    ctx.lineTo(512, 336);
+    ctx.lineTo(194, 384);
     ctx.closePath();
     ctx.fill();
+
+    ctx.fillStyle = 'rgba(176, 198, 218, 0.32)';
+    ctx.beginPath();
+    ctx.moveTo(18, 304);
+    ctx.lineTo(184, 268);
+    ctx.lineTo(220, 468);
+    ctx.lineTo(44, 496);
+    ctx.closePath();
+    ctx.fill();
+
+    // 低可视空天军战术红星轮廓与战术编号 07
+    ctx.strokeStyle = 'rgba(148, 56, 56, 0.42)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let k = 0; k < 5; k++) {
+      const a0 = -Math.PI / 2 + (k * 2 * Math.PI) / 5;
+      const a1 = a0 + Math.PI / 5;
+      const rO = 20;
+      const rI = 8.5;
+      const cx = 112;
+      const cy = 112;
+      if (k === 0) ctx.moveTo(cx + Math.cos(a0) * rO, cy + Math.sin(a0) * rO);
+      else ctx.lineTo(cx + Math.cos(a0) * rO, cy + Math.sin(a0) * rO);
+      ctx.lineTo(cx + Math.cos(a1) * rI, cy + Math.sin(a1) * rI);
+    }
+    ctx.closePath();
+    ctx.stroke();
+
+    ctx.font = '700 26px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(34, 52, 72, 0.56)';
+    ctx.fillText('07', 352, 94);
+  } else if (kind === 'f16') {
+    // F-16C Have Glass V 两色战术灰锐利分界
+    ctx.fillStyle = 'rgba(92, 104, 118, 0.28)';
+    ctx.beginPath();
+    ctx.moveTo(0, 64);
+    ctx.lineTo(290, 24);
+    ctx.lineTo(340, 224);
+    ctx.lineTo(40, 268);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.font = '700 20px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(42, 50, 58, 0.52)';
+    ctx.fillText('AF-89', 72, 118);
+    ctx.font = '700 11px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(42, 50, 58, 0.44)';
+    ctx.fillText('NO STEP', 332, 246);
+  } else {
+    // F/A-18 HARV NASA 科研高对比涂装标识与警戒线
+    ctx.fillStyle = 'rgba(26, 72, 136, 0.26)';
+    ctx.fillRect(0, 232, size, 24);
+    ctx.fillStyle = 'rgba(196, 55, 47, 0.34)';
+    ctx.fillRect(0, 256, size, 8);
+    ctx.font = '700 22px ui-monospace, monospace';
+    ctx.fillStyle = 'rgba(22, 56, 108, 0.62)';
+    ctx.fillText('NASA 840', 68, 116);
   }
 
-  // 气动方向气流渍（Oil streaking）
-  for (let i = 0; i < 24; i++) {
-    const x = Math.floor(nextRand() * 256);
-    const y = Math.floor(nextRand() * 256);
-    const len = 18 + Math.floor(nextRand() * 48);
+  // 3. 柔和气流做旧污渍（沿纵轴方向，克制有度）
+  for (let i = 0; i < 36; i++) {
+    const x = Math.floor(nextRand() * size);
+    const y = Math.floor(nextRand() * size);
+    const len = 24 + Math.floor(nextRand() * 76);
     const g = ctx.createLinearGradient(x, y, x, y + len);
-    g.addColorStop(0, 'rgba(34, 42, 52, 0.16)');
-    g.addColorStop(1, 'rgba(34, 42, 52, 0)');
+    g.addColorStop(0, 'rgba(28, 36, 46, 0.18)');
+    g.addColorStop(1, 'rgba(28, 36, 46, 0)');
     ctx.fillStyle = g;
     ctx.fillRect(x, y, 2, len);
   }
 
-  // 精细蒙皮拼缝线与检修口盖
-  ctx.strokeStyle = 'rgba(26, 34, 44, 0.34)';
+  // 4. 锐利主蒙皮拼缝线（64px 主框 + 32px 次缝）
+  ctx.strokeStyle = 'rgba(18, 24, 32, 0.46)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let p = 32; p < 256; p += 32) {
+  for (let p = 64; p < size; p += 64) {
     ctx.moveTo(p + 0.5, 0);
-    ctx.lineTo(p + 0.5, 256);
+    ctx.lineTo(p + 0.5, size);
     ctx.moveTo(0, p + 0.5);
-    ctx.lineTo(256, p + 0.5);
+    ctx.lineTo(size, p + 0.5);
   }
   ctx.stroke();
 
-  // 高光侧缝边（微浮雕面板感）
-  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.strokeStyle = 'rgba(24, 32, 42, 0.24)';
   ctx.beginPath();
-  for (let p = 32; p < 256; p += 32) {
-    ctx.moveTo(p + 1.5, 0);
-    ctx.lineTo(p + 1.5, 256);
-    ctx.moveTo(0, p + 1.5);
-    ctx.lineTo(256, p + 1.5);
+  for (let p = 32; p < size; p += 64) {
+    ctx.moveTo(p + 0.5, 0);
+    ctx.lineTo(p + 0.5, size);
+    ctx.moveTo(0, p + 0.5);
+    ctx.lineTo(size, p + 0.5);
   }
   ctx.stroke();
+
+  // 微浮雕高光侧缝边
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
+  ctx.beginPath();
+  for (let p = 64; p < size; p += 64) {
+    ctx.moveTo(p + 1.5, 0);
+    ctx.lineTo(p + 1.5, size);
+    ctx.moveTo(0, p + 1.5);
+    ctx.lineTo(size, p + 1.5);
+  }
+  ctx.stroke();
+
+  // 5. 检修口盖（Access Hatch）与微铆钉点阵
+  ctx.strokeStyle = 'rgba(22, 28, 36, 0.52)';
+  ctx.fillStyle = 'rgba(44, 54, 66, 0.10)';
+  const hatches = [
+    [80, 144, 36, 28],
+    [208, 80, 40, 32],
+    [336, 144, 34, 26],
+    [144, 336, 42, 30],
+    [272, 272, 38, 30],
+    [400, 336, 36, 28],
+    [80, 400, 32, 24],
+    [336, 400, 44, 28]
+  ] as const;
+  for (const [hx, hy, hw, hh] of hatches) {
+    ctx.fillRect(hx, hy, hw, hh);
+    ctx.strokeRect(hx + 0.5, hy + 0.5, hw, hh);
+  }
+
+  ctx.fillStyle = 'rgba(22, 28, 36, 0.36)';
+  for (let p = 64; p < size; p += 64) {
+    for (let q = 8; q < size; q += 16) {
+      ctx.fillRect(p - 3, q, 1.5, 1.5);
+      ctx.fillRect(p + 3, q, 1.5, 1.5);
+      ctx.fillRect(q, p - 3, 1.5, 1.5);
+      ctx.fillRect(q, p + 3, 1.5, 1.5);
+    }
+  }
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.anisotropy = Math.min(4, Math.max(1, maxAnisotropy));
   tex.wrapS = RepeatWrapping;
   tex.wrapT = RepeatWrapping;
   tex.needsUpdate = true;
@@ -546,7 +668,7 @@ export function createAirframePanelTexture(kind: AirframeKind): CanvasTexture | 
 }
 
 /**
- * 单 Pass 军工战术蒙皮着色器（半球天空光 + 主日光漫反射 + 哑光金属高光 + 逆光冷冽菲涅尔边缘高光 + 指数大气雾）
+ * 单 Pass 军工战术蒙皮着色器（半球天空光 + 主日光高对比漫反射 + 哑光金属高光 + 冷冽菲涅尔轮廓光 + 单 Pass ACES 色调映射）
  */
 export function createMilitaryAirframeMaterial(
   panelTex: CanvasTexture | null,
@@ -559,8 +681,8 @@ export function createMilitaryAirframeMaterial(
       uMap: { value: panelTex },
       uHasMap: { value: panelTex ? 1.0 : 0.0 },
       uSunDir: { value: sunDir.clone().normalize() },
-      uSkyColor: { value: new Color(0x88bce8) },
-      uGroundBounce: { value: new Color(0x4b534d) },
+      uSkyColor: { value: new Color(0x74b2eb) },
+      uGroundBounce: { value: new Color(0x3a4846) },
       uFogColor: { value: fogColor.clone() },
       uFogDensity: { value: fogDensity }
     },
@@ -601,6 +723,7 @@ export function createMilitaryAirframeMaterial(
       varying float vViewDist;
       varying vec2 vUv;
       varying vec4 vColorMetal;
+      ${ACES_TONEMAP_GLSL}
       void main() {
         vec3 N = normalize(vNormalWorld);
         vec3 L = normalize(uSunDir);
@@ -610,15 +733,15 @@ export function createMilitaryAirframeMaterial(
         float metal = vColorMetal.a;
         if (uHasMap > 0.5) {
           vec3 texCol = texture2D(uMap, vUv).rgb;
-          baseCol *= mix(vec3(1.0), texCol * 1.12, 0.72);
+          baseCol *= mix(vec3(1.0), texCol * 1.14, 0.84);
         }
 
-        // 半球环境光 + 主日光（军工高对比明暗交界）
+        // 半球环境光 + 主日光（拉开金属明暗交界与机翼上下反差）
         float hemiMix = N.y * 0.5 + 0.5;
-        vec3 ambient = mix(uGroundBounce, uSkyColor, hemiMix) * (0.58 - metal * 0.12);
+        vec3 ambient = mix(uGroundBounce, uSkyColor, hemiMix) * (0.50 - metal * 0.14);
         float ndl = max(dot(N, L), 0.0);
-        float wrap = max(dot(N, L) * 0.5 + 0.5, 0.0);
-        vec3 diffuse = vec3(1.06, 1.0, 0.91) * (ndl * 0.92 + wrap * wrap * 0.12);
+        float wrap = max(dot(N, L) * 0.45 + 0.55, 0.0);
+        vec3 diffuse = vec3(1.22, 1.15, 1.04) * (ndl * 0.98 + wrap * wrap * 0.10);
 
         // Blinn-Phong 哑光金属高光（乘法链替代 pow，零昂贵 transcendental ALU）
         vec3 H = normalize(L + viewDirW);
@@ -627,22 +750,23 @@ export function createMilitaryAirframeMaterial(
         float h4 = h2 * h2;
         float h16 = h4 * h4 * h4 * h4;
         float h64 = h16 * h16 * h16 * h16;
-        float spec = mix(h16 * 0.24, h64 * 0.85, metal);
+        float spec = mix(h16 * 0.28, h64 * 1.05, metal);
 
-        // 逆光/掠射冷冽菲涅尔边缘高光（摆脱塑料积木感的关键一笔）
+        // 逆光/掠射冷冽菲涅尔轮廓光（清晰勾勒边条、双垂尾与后短舱边缘）
         float ndv = max(dot(N, viewDirW), 0.0);
         float invNdv = 1.0 - ndv;
         float fresnel = invNdv * invNdv * invNdv;
-        vec3 rimCol = mix(uSkyColor, vec3(0.96, 0.98, 1.0), 0.52);
-        vec3 rim = rimCol * fresnel * mix(0.28, 0.62, metal) * (0.45 + 0.55 * hemiMix);
+        vec3 rimCol = mix(uSkyColor, vec3(0.95, 0.98, 1.0), 0.55);
+        vec3 rim = rimCol * fresnel * mix(0.32, 0.72, metal) * (0.42 + 0.58 * hemiMix);
 
-        vec3 col = baseCol * (ambient + diffuse) + vec3(1.0, 0.97, 0.92) * spec + rim;
+        vec3 col = baseCol * (ambient + diffuse) + vec3(1.08, 1.03, 0.96) * spec + rim;
 
-        // 与场景一致的快速大气透视雾
+        // 与场景一致的轻透大气透视雾
         float fd = uFogDensity * vViewDist;
         float fogFactor = 1.0 - 1.0 / (1.0 + fd * (1.0 + 0.5 * fd));
         col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
 
+        col = acesToneMap(col * 1.05);
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
       }
@@ -651,7 +775,7 @@ export function createMilitaryAirframeMaterial(
 }
 
 /**
- * 镀膜座舱盖单 Pass 菲涅尔光学着色器（F-16 暖金镀膜 / HARV & Su-35 冷蓝军工防雷达镀膜）
+ * 镀膜座舱盖单 Pass 菲涅尔光学着色器（通透中心 + 金/冷蓝防雷达镀膜反射 + 单 Pass ACES）
  */
 function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): ShaderMaterial {
   const isGold = kind === 'f16';
@@ -660,8 +784,8 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
     depthWrite: true,
     uniforms: {
       uSunDir: { value: sunDir.clone().normalize() },
-      uTint: { value: new Color(isGold ? 0x765c22 : 0x183146) },
-      uReflect: { value: new Color(isGold ? 0xffe08c : 0xa4e0ff) }
+      uTint: { value: new Color(isGold ? 0x5c4414 : 0x0e2438) },
+      uReflect: { value: new Color(isGold ? 0xffd978 : 0x8cd6ff) }
     },
     vertexShader: `
       varying vec3 vNormalW;
@@ -679,6 +803,7 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
       uniform vec3 uReflect;
       varying vec3 vNormalW;
       varying vec3 vWorldPos;
+      ${ACES_TONEMAP_GLSL}
       void main() {
         vec3 N = normalize(vNormalW);
         vec3 L = normalize(uSunDir);
@@ -690,11 +815,15 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
         float ndh = max(dot(N, H), 0.0);
         float h4 = ndh * ndh * ndh * ndh;
         float h16 = h4 * h4 * h4 * h4;
-        float spec = h16 * h16 * h16 * h16 * 1.4;
-        float skyBand = smoothstep(-0.1, 0.7, reflect(-V, N).y);
-        vec3 env = mix(uTint * 0.75, uReflect * 0.96, skyBand);
-        vec3 col = mix(uTint, env, 0.42 + 0.54 * fresnel) + vec3(1.0, 0.97, 0.88) * spec;
-        float alpha = clamp(0.74 + 0.22 * fresnel + spec * 0.25, 0.0, 0.96);
+        float h64 = h16 * h16 * h16 * h16;
+        float spec = h64 * 1.85 + h16 * 0.18;
+        vec3 R = reflect(-V, N);
+        float skyBand = smoothstep(-0.08, 0.62, R.y);
+        float horizonGlow = exp(-abs(R.y) * 7.5);
+        vec3 env = mix(uTint * 0.68, uReflect * 1.08, skyBand) + uReflect * horizonGlow * 0.28;
+        vec3 col = mix(uTint * 0.72, env, 0.34 + 0.62 * fresnel) + vec3(1.15, 1.08, 0.96) * spec;
+        col = acesToneMap(col * 1.05);
+        float alpha = clamp(0.56 + 0.36 * fresnel + min(spec * 0.35, 0.32), 0.0, 0.94);
         gl_FragColor = vec4(col, alpha);
         #include <colorspace_fragment>
       }
@@ -704,10 +833,11 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
 
 /**
  * 单 Draw Call 程序化体积加力尾焰 ShaderMaterial：
- * 替代旧版 5 个叠加圆锥 Mesh，在片元中动态合成：
- * - 视角菲涅尔柔和体积边界（无硬几何边）
- * - 随油门与时间高速脉动的蓝白马赫钻石激波菱形（Shock Diamonds）
- * - 军推琥珀橙 / 满加力冰蓝炽白物理色温无缝切换
+ * 通过合批顶点属性 aColorMetal.r 区分外层半透明紫蓝电离外焰（0.0）与内层分节炽白马赫钻石核（1.0），
+ * 配合 FrontSide 杜绝前后四层叠加爆白，并接入单 Pass ACES 色调映射：
+ * - 喷口内壁暗红炙热过渡环
+ * - 半透明紫蓝电离外焰
+ * - 4~5 节晶莹分明的炽白-淡蓝马赫钻石激波核（Shock Diamonds）
  */
 export function createAfterburnerPlumeMaterial(): {
   material: ShaderMaterial;
@@ -723,14 +853,17 @@ export function createAfterburnerPlumeMaterial(): {
     transparent: true,
     depthWrite: false,
     blending: AdditiveBlending,
-    side: DoubleSide,
+    side: FrontSide,
     uniforms,
     vertexShader: `
+      attribute vec4 aColorMetal;
       varying vec2 vUv;
       varying vec3 vNormalV;
       varying vec3 vViewDirV;
+      varying float vLayer;
       void main() {
         vUv = uv;
+        vLayer = aColorMetal.r;
         vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
         vNormalV = normalize(normalMatrix * normal);
         vViewDirV = normalize(-mvPos.xyz);
@@ -744,51 +877,64 @@ export function createAfterburnerPlumeMaterial(): {
       varying vec2 vUv;
       varying vec3 vNormalV;
       varying vec3 vViewDirV;
+      varying float vLayer;
+      ${ACES_TONEMAP_GLSL}
 
       void main() {
         // vUv.y: 0.0 在喷口根部 -> 1.0 在尾焰末端
         float axial = clamp(vUv.y, 0.0, 1.0);
         float edge = abs(dot(normalize(vNormalV), normalize(vViewDirV)));
-        // 兼容正后方追尾与侧方轨道视角，保证低掠射角依然饱满通透
-        float softEdge = smoothstep(0.03, 0.48, edge);
+        float softEdge = smoothstep(0.06, 0.62, edge);
 
-        // 沿轴向衰减与喷口根部炽热过渡
-        float rootFade = smoothstep(0.0, 0.04, axial);
+        float rootFade = smoothstep(0.0, 0.045, axial);
         float invAx = 1.0 - axial;
-        float tailFade = mix(invAx * invAx, invAx * sqrt(max(invAx, 0.0)), uAfterburner);
+        float tailFade = mix(invAx * invAx, pow(max(invAx, 0.0), 1.35), uAfterburner);
 
-        // 紊流高频闪动（零纹理采样，纯三角波合成）
-        float turb = 0.90 + 0.10 * sin(axial * 30.0 - uTime * 46.0 + sin(vUv.x * 18.84));
+        // 高频气流紊动（纯解析三角波，零纹理采样）
+        float turb = 0.92 + 0.08 * sin(axial * 34.0 - uTime * 48.0 + sin(vUv.x * 18.84));
 
-        // 程序化马赫钻石激波核（4~5 节随加力显影的炽白菱形驻波）
-        float wave = max(0.0, cos((axial * 28.0) - uTime * 9.0));
-        float w2 = wave * wave;
-        float machDiamond = w2 * w2 * smoothstep(0.02, 0.10, axial) * invAx;
-        float nozzleHot = invAx * invAx * invAx * invAx;
-        float coreBeam = (0.35 + 0.65 * softEdge) * invAx;
+        // 清晰分节的 5 节马赫钻石驻波（高次幂尖峰 + 明确节间低谷）
+        float phase = axial * 31.4159 - uTime * 8.0;
+        float rawWave = 0.5 + 0.5 * cos(phase);
+        float w2 = rawWave * rawWave;
+        float w4 = w2 * w2;
+        float machDiamond = w4 * w2 * smoothstep(0.04, 0.12, axial) * smoothstep(0.95, 0.18, axial);
 
-        // 军推色温（暖琥珀橙） vs 满加力色温（冰蓝电离外焰 + 炽白马赫钻石核）
-        vec3 milOuter = vec3(1.0, 0.46, 0.12);
-        vec3 milCore = vec3(1.0, 0.88, 0.62);
-        vec3 abOuter = vec3(0.32, 0.68, 1.0);
-        vec3 abWarmTip = vec3(1.0, 0.66, 0.28);
-        vec3 abDiamond = vec3(0.98, 0.99, 1.0);
+        // 喷口根部暗红炙热过渡环（机械质感与炽热内腔衔接）
+        float nozzleRing = smoothstep(0.18, 0.0, axial) * smoothstep(0.0, 0.03, axial);
 
-        vec3 outerCol = mix(milOuter, mix(abOuter, abWarmTip, smoothstep(0.40, 0.94, axial)), uAfterburner);
-        vec3 innerCol = mix(milCore, abDiamond, uAfterburner);
+        // 军推（琥珀橙） vs 满加力（暗红喷口环 + 半透明紫蓝电离外焰 + 晶莹炽白马赫钻石核）
+        vec3 milOuter = vec3(0.92, 0.36, 0.08);
+        vec3 milCore = vec3(1.15, 0.72, 0.28);
+        vec3 abVioletBlue = vec3(0.24, 0.42, 1.05);
+        vec3 abMidWarm = vec3(0.76, 0.40, 0.62);
+        vec3 abTipAmber = vec3(0.95, 0.48, 0.16);
+        vec3 abHotRing = vec3(1.15, 0.28, 0.05);
+        vec3 abDiamondCol = vec3(1.35, 1.48, 1.75);
 
-        vec3 col = outerCol * (0.45 + 0.85 * softEdge)
-                 + innerCol * (coreBeam * (0.55 + 0.65 * uAfterburner) + nozzleHot * 0.85)
-                 + abDiamond * machDiamond * uAfterburner * 1.55;
+        float isCore = step(0.5, vLayer);
 
-        float alpha = clamp(
-          (0.38 + 0.55 * softEdge + coreBeam * 0.35 + machDiamond * uAfterburner * 0.65)
-          * rootFade * tailFade * turb * uIntensity,
-          0.0,
-          1.0
-        );
+        // 外电离焰壳：半透明紫蓝主调 + 喷口暗红炙热环 + 尾端暖橙渐消，严格控亮不糊白
+        vec3 abOuterGrad = mix(abVioletBlue, mix(abMidWarm, abTipAmber, smoothstep(0.52, 0.96, axial)), smoothstep(0.18, 0.78, axial));
+        vec3 outerCol = mix(milOuter, abOuterGrad, uAfterburner) * (0.28 + 0.48 * softEdge)
+                      + abHotRing * nozzleRing * (0.55 + 0.45 * uAfterburner)
+                      + vec3(0.32, 0.56, 1.10) * machDiamond * uAfterburner * 0.28;
+
+        // 内层马赫钻石核锥：节间压暗、节峰晶莹炽白，凸显一节节清晰的激波菱形
+        vec3 coreBase = mix(milCore * 0.55, vec3(0.22, 0.44, 0.92) * 0.30, uAfterburner);
+        vec3 coreCol = coreBase * (0.32 + 0.52 * softEdge)
+                     + abHotRing * nozzleRing * 0.65
+                     + abDiamondCol * machDiamond * (0.35 + 1.45 * uAfterburner);
+
+        vec3 hdrCol = mix(outerCol, coreCol, isCore);
+        vec3 mappedCol = acesToneMap(hdrCol);
+
+        float outerAlpha = (0.16 + 0.36 * softEdge + nozzleRing * 0.35) * rootFade * tailFade;
+        float coreAlpha = (0.12 + 0.26 * softEdge + machDiamond * (0.32 + 0.58 * uAfterburner) + nozzleRing * 0.30)
+                        * rootFade * tailFade;
+        float alpha = clamp(mix(outerAlpha, coreAlpha, isCore) * turb * uIntensity, 0.0, 0.92);
         if (alpha < 0.01) discard;
-        gl_FragColor = vec4(col * alpha, alpha);
+        gl_FragColor = vec4(mappedCol * alpha, alpha);
       }
     `
   });
@@ -1061,52 +1207,61 @@ export function createFighterRig(
       color: baseBody,
       metalness: 0.26
     });
-    // Su-35 标志性修长中央尾锥 Stinger
+    // Su-35 标志性背部饱满整流脊背与中央尾锥 Stinger（强化后视立体厚度，杜绝单薄片感）
     staticParts.push({
       geometry: createLoftedFuselage(
         [
-          { z: 4.5 * scale, rx: 0.32 * scale, ryTop: 0.26 * scale, ryBot: 0.18 * scale, yOffset: 0.06 * scale },
-          { z: 6.2 * scale, rx: 0.22 * scale, ryTop: 0.18 * scale, ryBot: 0.14 * scale, yOffset: 0.04 * scale },
-          { z: 7.45 * scale, rx: 0.05 * scale, ryTop: 0.05 * scale, ryBot: 0.04 * scale, yOffset: 0.02 * scale }
+          { z: -1.8 * scale, rx: 0.48 * scale, ryTop: 0.34 * scale, ryBot: 0.1 * scale, yOffset: 0.34 * scale, power: 2.5 },
+          { z: 1.4 * scale, rx: 0.44 * scale, ryTop: 0.3 * scale, ryBot: 0.1 * scale, yOffset: 0.34 * scale, power: 2.4 },
+          { z: 4.5 * scale, rx: 0.36 * scale, ryTop: 0.28 * scale, ryBot: 0.2 * scale, yOffset: 0.12 * scale, power: 2.2 },
+          { z: 6.2 * scale, rx: 0.24 * scale, ryTop: 0.2 * scale, ryBot: 0.16 * scale, yOffset: 0.06 * scale, power: 2.1 },
+          { z: 7.45 * scale, rx: 0.06 * scale, ryTop: 0.06 * scale, ryBot: 0.05 * scale, yOffset: 0.02 * scale, power: 2.0 }
         ],
-        10
+        12
       ),
       color: upperCamo,
-      metalness: 0.24
+      metalness: 0.26
     });
-    // 宽间距双发发动机短舱（尾部钛合金烧蚀段）+ 机腹双矩形斜切进气道
+    // 宽间距双发发动机短舱（尾部钛合金烧蚀段）+ 机腹双矩形斜切进气道 + 垂尾尾撑过渡
     for (const side of [-1, 1]) {
       const nx = side * 0.92 * scale;
       staticParts.push({
         geometry: createLoftedFuselage(
           [
-            { z: -1.6 * scale, rx: 0.48 * scale, ryTop: 0.34 * scale, ryBot: 0.38 * scale, yOffset: -0.34 * scale, power: 2.8 },
-            { z: 1.4 * scale, rx: 0.56 * scale, ryTop: 0.46 * scale, ryBot: 0.46 * scale, yOffset: -0.14 * scale, power: 2.4 },
-            { z: 4.2 * scale, rx: 0.54 * scale, ryTop: 0.48 * scale, ryBot: 0.46 * scale, yOffset: -0.08 * scale, power: 2.1 }
+            { z: -1.6 * scale, rx: 0.5 * scale, ryTop: 0.38 * scale, ryBot: 0.4 * scale, yOffset: -0.32 * scale, power: 2.8 },
+            { z: 1.4 * scale, rx: 0.6 * scale, ryTop: 0.5 * scale, ryBot: 0.48 * scale, yOffset: -0.12 * scale, power: 2.4 },
+            { z: 4.2 * scale, rx: 0.58 * scale, ryTop: 0.52 * scale, ryBot: 0.48 * scale, yOffset: -0.06 * scale, power: 2.2 }
           ],
-          12
+          14
         ),
         matrix: makeTransform(nx, 0, 0),
         color: upperCamo,
-        metalness: 0.26
+        metalness: 0.28
       });
-      // 烧蚀钛合金后短舱段
+      // 烧蚀钛合金后短舱段（高金属度凸显 AL-41F1S 金属机械质感）
       staticParts.push({
         geometry: createLoftedFuselage(
           [
-            { z: 4.2 * scale, rx: 0.54 * scale, ryTop: 0.48 * scale, ryBot: 0.46 * scale, yOffset: -0.08 * scale },
-            { z: 5.45 * scale, rx: 0.46 * scale, ryTop: 0.45 * scale, ryBot: 0.44 * scale, yOffset: -0.08 * scale }
+            { z: 4.2 * scale, rx: 0.58 * scale, ryTop: 0.52 * scale, ryBot: 0.48 * scale, yOffset: -0.06 * scale },
+            { z: 5.45 * scale, rx: 0.49 * scale, ryTop: 0.48 * scale, ryBot: 0.46 * scale, yOffset: -0.08 * scale }
           ],
-          12
+          14
         ),
         matrix: makeTransform(nx, 0, 0),
         color: titaniumCol,
-        metalness: 0.68
+        metalness: 0.74
+      });
+      // 双垂尾外侧尾撑整流梁（扎实托起双垂尾与平尾转轴）
+      staticParts.push({
+        geometry: new BoxGeometry(0.28 * scale, 0.3 * scale, 2.55 * scale),
+        matrix: makeTransform(side * 1.42 * scale, 0.14 * scale, 4.15 * scale),
+        color: baseBody,
+        metalness: 0.28
       });
       // 进气口黑腔
       staticParts.push({
-        geometry: new BoxGeometry(0.76 * scale, 0.54 * scale, 0.14 * scale),
-        matrix: makeTransform(nx, -0.38 * scale, -1.62 * scale, 0.22, 0, 0),
+        geometry: new BoxGeometry(0.78 * scale, 0.56 * scale, 0.14 * scale),
+        matrix: makeTransform(nx, -0.36 * scale, -1.62 * scale, 0.22, 0, 0),
         color: darkCavity,
         metalness: 0.05
       });
@@ -1159,8 +1314,8 @@ export function createFighterRig(
         tipTrailZ: wingTipTrail,
         rootY: 0.04 * scale,
         tipY: (kind === 'fa18_harv' ? -0.08 : 0.0) * scale,
-        rootThick: 0.24 * scale,
-        tipThick: 0.075 * scale,
+        rootThick: 0.28 * scale,
+        tipThick: 0.095 * scale,
         side
       }),
       color: baseBody,
@@ -1180,8 +1335,8 @@ export function createFighterRig(
         tipTrailZ: wingRootLead + 0.5 * scale,
         rootY: 0.08 * scale,
         tipY: 0.05 * scale,
-        rootThick: 0.13 * scale,
-        tipThick: 0.06 * scale,
+        rootThick: 0.17 * scale,
+        tipThick: 0.085 * scale,
         side
       }),
       color: kind === 'fa18_harv' ? accentCol : upperCamo,
@@ -1230,26 +1385,26 @@ export function createFighterRig(
         rootTrailZ: 0.55 * scale,
         tipLeadZ: 0.05 * scale,
         tipTrailZ: 0.85 * scale,
-        rootThick: 0.16 * scale,
-        tipThick: 0.055 * scale
+        rootThick: (kind === 'su35' ? 0.22 : 0.19) * scale,
+        tipThick: (kind === 'su35' ? 0.095 : 0.08) * scale
       }),
-      matrix: makeTransform(fp.x, 0.36 * scale, fp.z, 0, 0, fp.tiltZ),
+      matrix: makeTransform(fp.x, (kind === 'su35' ? 0.26 : 0.34) * scale, fp.z, 0, 0, fp.tiltZ),
       color: upperCamo,
-      metalness: 0.24
+      metalness: 0.26
     });
     // 垂尾顶部涂装色带 / 电子战天线整流帽
     staticParts.push({
-      geometry: new BoxGeometry(0.08 * scale, 0.18 * scale, 0.82 * scale),
+      geometry: new BoxGeometry(0.11 * scale, 0.19 * scale, 0.84 * scale),
       matrix: makeTransform(
         fp.x - Math.sin(fp.tiltZ) * fp.h,
-        0.36 * scale + Math.cos(fp.tiltZ) * fp.h,
+        (kind === 'su35' ? 0.26 : 0.34) * scale + Math.cos(fp.tiltZ) * fp.h,
         fp.z + 0.45 * scale,
         0,
         0,
         fp.tiltZ
       ),
       color: accentCol,
-      metalness: 0.2
+      metalness: 0.22
     });
   }
 
@@ -1416,8 +1571,8 @@ export function createFighterRig(
   }
   const sharedNozzleGeo = mergeStaticGeometries(nozzleParts, true);
 
-  // 单 Draw Call 双层体积尾焰合批几何（外层电离焰体 + 内层核心锥合并为 1 个 BufferGeometry = 1 DC！）
-  const plumeLen = 5.6 * scale;
+  // 单 Draw Call 双层体积尾焰合批几何（外层紫蓝电离焰壳 color=0x000000 + 内层马赫钻石核锥 color=0xffffff = 1 DC！）
+  const plumeLen = 5.4 * scale;
   const buildPlumeShell = (rTop: number, rBot: number, len: number, radialSegs: number, heightSegs: number) => {
     const g = new CylinderGeometry(rTop, rBot, len, radialSegs, heightSegs, true);
     const uvAttr = g.getAttribute('uv');
@@ -1430,8 +1585,8 @@ export function createFighterRig(
   };
   const sharedPlumeGeo = mergeStaticGeometries(
     [
-      { geometry: buildPlumeShell(0.4 * scale, 0.06 * scale, plumeLen, 12, 6), color: 0xffffff },
-      { geometry: buildPlumeShell(0.23 * scale, 0.02 * scale, plumeLen * 0.78, 10, 4), color: 0xffffff }
+      { geometry: buildPlumeShell(0.39 * scale, 0.07 * scale, plumeLen, 14, 8), color: 0x000000 },
+      { geometry: buildPlumeShell(0.22 * scale, 0.03 * scale, plumeLen * 0.84, 12, 6), color: 0xffffff }
     ],
     true
   );

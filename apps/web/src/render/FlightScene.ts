@@ -15,7 +15,8 @@ import {
   LessEqualDepth,
   Line,
   LineBasicMaterial,
-  LinearMipmapNearestFilter,
+  LinearFilter,
+  LinearMipmapLinearFilter,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
@@ -39,6 +40,7 @@ import {
 import type { AirframeKind, ScenarioRuntimeMeta } from '../scenarios/scenarioCatalog.js';
 import type { TacticalTargetScreen } from '../tactical/MissionDirector.js';
 import {
+  ACES_TONEMAP_GLSL,
   createAfterburnerPlumeMaterial,
   createAirframePanelTexture,
   createFighterRig,
@@ -107,6 +109,8 @@ export type RenderQualityTier = 'standard' | 'eco';
 export interface RenderQualityProfile {
   readonly tier: RenderQualityTier;
   readonly maxPixelRatio: number;
+  readonly antialias: boolean;
+  readonly anisotropy: number;
   readonly cloudCount: number;
   readonly enableWingtipTrails: boolean;
   readonly terrainGridOpacity: number;
@@ -119,8 +123,16 @@ export interface SceneRenderInfo {
   readonly textures: number;
   readonly drsScale: number;
   readonly gpuMs: number | null;
+  readonly antialias: boolean;
+  readonly anisotropy: number;
 }
 
+/**
+ * 画质清晰度预算分层：
+ * - standard（默认高清档）：移动端与桌面端均放开至原生视网膜上限 2.5x DPR + 硬件原生 MSAA + 4x 各向异性过滤，
+ *   彻底对齐 DOM 字体与 3D 战机清晰度，把手机 TBDR GPU 富余算力精准换成肉眼锐度；
+ * - eco（省电档）：保留 1.0x 低倍率与轻量预算供弱机切换。
+ */
 export function resolveQualityProfile(
   tier: RenderQualityTier,
   isMobile: boolean
@@ -129,49 +141,56 @@ export function resolveQualityProfile(
     return {
       tier: 'eco',
       maxPixelRatio: 1.0,
+      antialias: false,
+      anisotropy: 2,
       cloudCount: 4,
       enableWingtipTrails: false,
-      terrainGridOpacity: 0.14
+      terrainGridOpacity: 0.12
     };
   }
   if (isMobile) {
     return {
       tier: 'standard',
-      maxPixelRatio: 1.15,
+      maxPixelRatio: 2.5,
+      antialias: true,
+      anisotropy: 4,
       cloudCount: 8,
       enableWingtipTrails: true,
-      terrainGridOpacity: 0.18
+      terrainGridOpacity: 0.14
     };
   }
   return {
     tier: 'standard',
-    maxPixelRatio: 1.4,
+    maxPixelRatio: 2.5,
+    antialias: true,
+    anisotropy: 4,
     cloudCount: 12,
     enableWingtipTrails: true,
-    terrainGridOpacity: 0.2
+    terrainGridOpacity: 0.15
   };
 }
 
 /**
- * 动态分辨率缩放（DRS）纯计算器：
- * 在低配手机或 4x CPU 节流下自动降低光栅化像素数与云层/拉烟开销，算力恢复后平滑回升。
+ * 动态分辨率缩放（DRS）纯计算器（清晰度优先策略）：
+ * - 60 FPS 满帧（<= 21ms，即 >= 48 FPS）严禁主动降分辨率，并快速恢复至 1.0；
+ * - 仅在真实帧率持续掉出 48 FPS 以下（> 21ms）时才温和介入，且默认下限不低于 0.72。
  */
 export function computeAdaptiveRenderScale(
   currentScale: number,
   frameIntervalEmaMs: number,
-  minScale = 0.52,
+  minScale = 0.72,
   maxScale = 1.0
 ): number {
   if (!Number.isFinite(frameIntervalEmaMs) || frameIntervalEmaMs <= 0) {
     return currentScale;
   }
-  if (frameIntervalEmaMs > 62) {
-    return Math.max(minScale, Number((currentScale - 0.16).toFixed(2)));
-  }
-  if (frameIntervalEmaMs > 36) {
+  if (frameIntervalEmaMs > 45) {
     return Math.max(minScale, Number((currentScale - 0.08).toFixed(2)));
   }
-  if (frameIntervalEmaMs < 21 && currentScale < maxScale) {
+  if (frameIntervalEmaMs > 21) {
+    return Math.max(minScale, Number((currentScale - 0.04).toFixed(2)));
+  }
+  if (frameIntervalEmaMs <= 18.5 && currentScale < maxScale) {
     return Math.min(maxScale, Number((currentScale + 0.06).toFixed(2)));
   }
   return currentScale;
@@ -353,58 +372,98 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
 }
 
 /**
- * 军工低饱和写实地形纹理（高加索/内华达冷冽战区色调：干地、暗绿林带、土路脉络与起伏微影）
+ * 512x512 高清冷峻战区地貌纹理（深绿针叶林带、岩灰山脊、规整农田色块、干线公路脉络与精细颗粒肌理）
+ * 启用三线性过滤（LinearMipmapLinearFilter）+ 各向异性过滤，消除中低空地面灰浆感。
  */
-function createTerrainTexture(): CanvasTexture | null {
-  const pair = makeCanvas(256, 256);
+function createTerrainTexture(maxAnisotropy = 4): CanvasTexture | null {
+  const size = 512;
+  const pair = makeCanvas(size, size);
   if (!pair) return null;
   const [canvas, ctx] = pair;
 
-  ctx.fillStyle = '#47534a';
-  ctx.fillRect(0, 0, 256, 256);
+  // 冷峻高加索/高原基调（避免偏灰偏白）
+  ctx.fillStyle = '#33423a';
+  ctx.fillRect(0, 0, size, size);
 
-  const palette = ['#4d594e', '#565d4f', '#3d4945', '#5f6353', '#43514b', '#52574b', '#384440'];
+  // 1. 宏观林地/草甸/岩脊地貌色块（高对比层次）
+  const palette = [
+    '#293b32',
+    '#3e4d3b',
+    '#4c5543',
+    '#24332d',
+    '#555a4a',
+    '#36483e',
+    '#5f614f',
+    '#2d3d38'
+  ];
   let seed = 918273;
-  for (let i = 0; i < 72; i++) {
+  const nextRand = () => {
     seed = (seed * 1664525 + 1013904223) >>> 0;
-    const x = seed % 256;
-    const y = (seed >>> 8) % 256;
-    const w = 16 + ((seed >>> 16) % 58);
-    const h = 14 + ((seed >>> 21) % 52);
+    return seed;
+  };
+  for (let i = 0; i < 120; i++) {
+    const r0 = nextRand();
+    const x = r0 % size;
+    const y = (r0 >>> 9) % size;
+    const w = 28 + ((r0 >>> 18) % 92);
+    const h = 24 + ((r0 >>> 23) % 86);
     ctx.fillStyle = palette[i % palette.length]!;
-    ctx.globalAlpha = 0.52;
+    ctx.globalAlpha = 0.72;
     ctx.fillRect(x, y, w, h);
-    if (x + w > 256) ctx.fillRect(x - 256, y, w, h);
-    if (y + h > 256) ctx.fillRect(x, y - 256, w, h);
+    if (x + w > size) ctx.fillRect(x - size, y, w, h);
+    if (y + h > size) ctx.fillRect(x, y - size, w, h);
+    if (x + w > size && y + h > size) ctx.fillRect(x - size, y - size, w, h);
   }
 
-  // 柔和道路与田界脉络
-  ctx.globalAlpha = 0.22;
-  ctx.strokeStyle = '#7f7d6d';
-  ctx.lineWidth = 1;
+  // 2. 山脊斜坡明暗脉络与河谷暗带
+  ctx.globalAlpha = 0.32;
+  for (let i = 0; i < 18; i++) {
+    const r0 = nextRand();
+    const x0 = r0 % size;
+    const y0 = (r0 >>> 10) % size;
+    const len = 80 + ((r0 >>> 19) % 140);
+    ctx.strokeStyle = i % 2 === 0 ? '#18221e' : '#747a66';
+    ctx.lineWidth = 4 + (i % 4) * 2;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x0 + len, y0 + ((i % 3) - 1) * 44);
+    ctx.stroke();
+  }
+
+  // 3. 清晰干线公路与农田田界脉络
+  ctx.globalAlpha = 0.34;
+  ctx.strokeStyle = '#8b8874';
+  ctx.lineWidth = 1.5;
   ctx.beginPath();
-  for (let i = 0; i < 6; i++) {
-    const pos = i * 42 + 13;
-    ctx.moveTo(0, pos);
-    ctx.lineTo(256, pos);
-    ctx.moveTo(pos, 0);
-    ctx.lineTo(pos, 256);
+  for (let i = 0; i < 8; i++) {
+    const pos = i * 64 + 19;
+    ctx.moveTo(0, pos + 0.5);
+    ctx.lineTo(size, pos + 0.5);
+    ctx.moveTo(pos + 0.5, 0);
+    ctx.lineTo(pos + 0.5, size);
   }
   ctx.stroke();
 
-  // 细颗粒地形噪点与微阴影（增加低空俯视速度感）
+  // 4. 高频细颗粒地貌微影（提供清晰锐利的低空速度纹理与高空质感）
   ctx.globalAlpha = 1;
-  for (let i = 0; i < 1400; i++) {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    const x = seed % 256;
-    const y = (seed >>> 9) % 256;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(18,24,20,0.22)' : 'rgba(196,204,186,0.12)';
+  for (let i = 0; i < 4200; i++) {
+    const r0 = nextRand();
+    const x = r0 % size;
+    const y = (r0 >>> 9) % size;
+    ctx.fillStyle =
+      i % 3 === 0
+        ? 'rgba(12,18,15,0.30)'
+        : i % 3 === 1
+          ? 'rgba(176,188,162,0.16)'
+          : 'rgba(24,38,30,0.22)';
     ctx.fillRect(x, y, 2, 2);
   }
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
-  tex.minFilter = LinearMipmapNearestFilter;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.anisotropy = Math.min(4, Math.max(1, maxAnisotropy));
   tex.wrapS = RepeatWrapping;
   tex.wrapT = RepeatWrapping;
   tex.needsUpdate = true;
@@ -412,14 +471,18 @@ function createTerrainTexture(): CanvasTexture | null {
 }
 
 /**
- * 单 Pass 大气海天融合地形（合并地表 + 淡战术经纬网 = 1 Draw Call！）
- * - 随视距与飞行高度平滑融入天空穹顶地平线色，彻底消除地平线死板硬切边；
- * - 向阳方位叠加柔和 Mie 大气尘霾散射，营造 DCS 级纵深空气感。
+ * 单 Pass 双频细节大气海天融合地形（合并地表 + 双频近远地貌 + 淡战术经纬网 + 单 Pass ACES = 1 Draw Call！）
+ * - 中景宏观采样 + 近景精细采样叠加，打破高空灰浆平铺感并保持低空锐利度；
+ * - 适度通透的冷蓝地平线薄雾，保留 2000~6000m 中空地貌清晰立体层次。
  */
-function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpacity: number): TerrainRig {
-  const groundTex = createTerrainTexture();
-  // 20x20 细分平面：将距离雾、太阳 Mie 散射与宏观地貌明暗前移到顶点着色器，片元仅做 1 次纹理采样 + 融合
-  const geo = new PlaneGeometry(92000, 92000, 20, 20);
+function createAtmosphericTerrain(
+  sunDir: Vector3,
+  horizonColor: Color,
+  gridOpacity: number,
+  maxAnisotropy = 4
+): TerrainRig {
+  const groundTex = createTerrainTexture(maxAnisotropy);
+  const geo = new PlaneGeometry(92000, 92000, 24, 24);
   geo.rotateX(-Math.PI / 2);
 
   const uniforms = {
@@ -427,7 +490,7 @@ function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpac
     uHasMap: { value: groundTex ? 1.0 : 0.0 },
     uHorizonColor: { value: horizonColor.clone() },
     uSunDir: { value: sunDir.clone().normalize() },
-    uFogDensity: { value: 0.000048 },
+    uFogDensity: { value: 0.000021 },
     uGridOpacity: { value: gridOpacity },
     uTileOrigin: { value: new Vector3(0, 0, 0) }
   };
@@ -443,9 +506,10 @@ function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpac
       varying vec2 vWorldXZ;
       varying vec3 vHazeCol;
       varying float vFogMix;
+      varying float vDetailFade;
       varying float vGridFade;
       varying float vGridLineW;
-      varying float vMacroMod;
+      varying float vMacroShade;
       void main() {
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vec3 toVert = wp.xyz - cameraPosition;
@@ -454,19 +518,23 @@ function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpac
 
         vec2 wxz = wp.xz + uTileOrigin.xz;
         vWorldXZ = wxz;
-        vMacroMod = 0.92 + 0.12 * sin(wxz.x * 0.00042) * cos(wxz.y * 0.00038);
+        // 宏观山脊与河谷明暗起伏（零额外纹理开销）
+        float ridgeA = sin(wxz.x * 0.00034 + cos(wxz.y * 0.00027) * 1.4);
+        float ridgeB = cos(wxz.y * 0.00046 - wxz.x * 0.00021);
+        vMacroShade = 0.86 + 0.22 * (0.55 * ridgeA + 0.45 * ridgeB);
 
         float sunAmt = max(dot(viewDir, uSunDir), 0.0);
         float s2 = sunAmt * sunAmt;
-        vHazeCol = uHorizonColor + vec3(0.22, 0.17, 0.10) * (s2 * s2 * s2);
+        vHazeCol = uHorizonColor + vec3(0.18, 0.14, 0.08) * (s2 * s2 * s2);
 
         float fd = uFogDensity * dist;
-        float expFog = 1.0 - 1.0 / (1.0 + fd * (1.0 + 0.5 * fd));
-        float horizonBlend = smoothstep(26000.0, 44000.0, dist);
+        float expFog = 1.0 - 1.0 / (1.0 + fd * (1.0 + 0.45 * fd));
+        float horizonBlend = smoothstep(30000.0, 45000.0, dist);
         vFogMix = clamp(max(expFog, horizonBlend), 0.0, 1.0);
 
-        vGridFade = clamp(1.0 - dist * 0.000072, 0.0, 1.0) * uGridOpacity;
-        vGridLineW = clamp(dist * 0.0012, 1.2, 6.5);
+        vDetailFade = clamp(1.0 - smoothstep(1800.0, 13500.0, dist), 0.0, 1.0);
+        vGridFade = clamp(1.0 - dist * 0.00008, 0.0, 1.0) * uGridOpacity;
+        vGridLineW = clamp(dist * 0.0011, 1.0, 5.5);
 
         gl_Position = projectionMatrix * viewMatrix * wp;
       }
@@ -477,23 +545,30 @@ function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpac
       varying vec2 vWorldXZ;
       varying vec3 vHazeCol;
       varying float vFogMix;
+      varying float vDetailFade;
       varying float vGridFade;
       varying float vGridLineW;
-      varying float vMacroMod;
+      varying float vMacroShade;
+      ${ACES_TONEMAP_GLSL}
 
       void main() {
-        vec3 col = vec3(0.30, 0.36, 0.32);
+        vec3 col = vec3(0.22, 0.30, 0.25);
         if (uHasMap > 0.5) {
-          col = texture2D(uMap, vWorldXZ * 0.00125).rgb * vMacroMod;
+          // 双频细节采样：中景宏观地貌色块（山脊/林地/路网）+ 近景精细肌理叠加
+          vec3 macroCol = texture2D(uMap, vWorldXZ * 0.00042).rgb;
+          vec3 detailCol = texture2D(uMap, vWorldXZ * 0.00215).rgb;
+          vec3 mixed = mix(macroCol, macroCol * (0.58 + detailCol * 1.18), 0.38 + 0.52 * vDetailFade);
+          col = mixed * vMacroShade * 1.16;
         }
 
         if (vGridFade > 0.015) {
           vec2 g = abs(fract(vWorldXZ * 0.002 - 0.5) - 0.5) * 500.0;
           float lineMask = 1.0 - smoothstep(0.0, vGridLineW, min(g.x, g.y));
-          col = mix(col, vec3(0.45, 0.56, 0.52), lineMask * vGridFade * 0.55);
+          col = mix(col, vec3(0.42, 0.58, 0.54), lineMask * vGridFade * 0.45);
         }
 
         col = mix(col, vHazeCol, vFogMix);
+        col = acesToneMap(col * 1.06);
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
       }
@@ -507,8 +582,9 @@ function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpac
 
 /**
  * 预烘焙 512x1024 军用跑道高细节纹理（沥青磨损 + 接地区重胎痕 + 边线 + 斑马入口 + 瞄准点 + 中心虚线 + 36/18 编号 = 仅 1 DC！）
+ * 开启三线性与各向异性过滤，低仰角进近标线锐利不发糊。
  */
-function createBakedRunwayTexture(): CanvasTexture | null {
+function createBakedRunwayTexture(maxAnisotropy = 4): CanvasTexture | null {
   const pair = makeCanvas(512, 1024);
   if (!pair) return null;
   const [canvas, ctx] = pair;
@@ -586,7 +662,9 @@ function createBakedRunwayTexture(): CanvasTexture | null {
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
-  tex.minFilter = LinearMipmapNearestFilter;
+  tex.minFilter = LinearMipmapLinearFilter;
+  tex.magFilter = LinearFilter;
+  tex.anisotropy = Math.min(4, Math.max(1, maxAnisotropy));
   tex.wrapS = ClampToEdgeWrapping;
   tex.wrapT = ClampToEdgeWrapping;
   tex.needsUpdate = true;
@@ -598,12 +676,12 @@ function createBakedRunwayTexture(): CanvasTexture | null {
  * - DC #1：预烘焙 512×1024 跑道主面（含全部标线/胎痕/编号）
  * - DC #2：跑道两侧助航灯 + 军用掩体机堡 + 空管指挥塔台（全部合批为 1 个顶点色 Mesh！）
  */
-function createRunwayGroup(): Group {
+function createRunwayGroup(maxAnisotropy = 4): Group {
   const group = new Group();
   const runwayLen = 3200;
   const runwayWidth = 58;
 
-  const runwayTex = createBakedRunwayTexture();
+  const runwayTex = createBakedRunwayTexture(maxAnisotropy);
   const asphaltGeo = new PlaneGeometry(runwayWidth, runwayLen);
   asphaltGeo.rotateX(-Math.PI / 2);
   const asphaltMat = new MeshBasicMaterial({
@@ -752,10 +830,10 @@ function createCloudPuffTexture(): CanvasTexture | null {
  */
 function createSkyDome(): SkyDomeRig {
   const uniforms = {
-    uZenithColor: { value: new Color(0x0f2f5e) },
-    uMidColor: { value: new Color(0x467db8) },
-    uHorizonColor: { value: new Color(0xc2d5e3) },
-    uGroundColor: { value: new Color(0x5b6a69) },
+    uZenithColor: { value: new Color(0x0a2960) },
+    uMidColor: { value: new Color(0x2b6cb8) },
+    uHorizonColor: { value: new Color(0x9bc4e2) },
+    uGroundColor: { value: new Color(0x3a4d4c) },
     uSunDir: { value: SUN_DIR_WORLD.clone() }
   };
 
@@ -780,16 +858,16 @@ function createSkyDome(): SkyDomeRig {
         float h = d.y;
         vec3 col;
         if (h >= 0.0) {
-          float lowMix = pow(clamp(h * 2.4, 0.0, 1.0), 0.56);
-          float highMix = pow(clamp((h - 0.12) / 0.88, 0.0, 1.0), 0.75);
+          float lowMix = pow(clamp(h * 2.8, 0.0, 1.0), 0.52);
+          float highMix = pow(clamp((h - 0.10) / 0.90, 0.0, 1.0), 0.72);
           col = mix(uHorizonColor, uMidColor, lowMix);
           col = mix(col, uZenithColor, highMix);
           float sunDot = max(dot(d, uSunDir), 0.0);
           float s2 = sunDot * sunDot;
-          float horizonBand = 1.0 / (1.0 + h * 9.0);
-          col += vec3(0.20, 0.16, 0.10) * (s2 * s2 * sunDot) * (0.35 + 0.65 * horizonBand);
+          float horizonBand = 1.0 / (1.0 + h * 10.0);
+          col += vec3(0.22, 0.17, 0.10) * (s2 * s2 * sunDot) * (0.30 + 0.70 * horizonBand);
         } else {
-          float gMix = pow(clamp(-h * 5.0, 0.0, 1.0), 0.68);
+          float gMix = pow(clamp(-h * 5.2, 0.0, 1.0), 0.65);
           col = mix(uHorizonColor, uGroundColor, gMix);
         }
         vSkyBase = col;
@@ -801,6 +879,7 @@ function createSkyDome(): SkyDomeRig {
       uniform vec3 uSunDir;
       varying vec3 vSkyBase;
       varying vec3 vDir;
+      ${ACES_TONEMAP_GLSL}
 
       void main() {
         vec3 col = vSkyBase;
@@ -809,10 +888,11 @@ function createSkyDome(): SkyDomeRig {
           float s2 = sunDot * sunDot;
           float s4 = s2 * s2;
           float s16 = s4 * s4 * s4 * s4;
-          col += vec3(1.0, 0.92, 0.78) * s16 * 0.34;
+          col += vec3(1.05, 0.94, 0.78) * s16 * 0.36;
           float sunDisc = smoothstep(0.9982, 0.9994, sunDot);
-          col += vec3(1.0, 0.98, 0.92) * sunDisc * 1.15;
+          col += vec3(1.3, 1.24, 1.12) * sunDisc * 1.4;
         }
+        col = acesToneMap(col * 1.05);
         gl_FragColor = vec4(col, 1.0);
         #include <colorspace_fragment>
       }
@@ -1104,6 +1184,9 @@ export class FlightScene {
   private drsScale = 1.0;
   private appliedPixelRatio = 1.0;
   private lastDrsAdjustMs = 0;
+  private drsSlowStreak = 0;
+  private readonly hardwareAnisotropy: number;
+  private readonly antialiasEnabled: boolean;
 
   private cameraMode: CameraMode = 'chase';
   private orbitYaw = 0.48;
@@ -1135,14 +1218,14 @@ export class FlightScene {
   private pendingGpuQueries: WebGLQuery[] = [];
   private gpuMsEma: number | null = null;
 
-  private readonly lowZenith = new Color(0x0f2f5e);
-  private readonly highZenith = new Color(0x051024);
-  private readonly lowMid = new Color(0x467db8);
-  private readonly highMid = new Color(0x163d70);
-  private readonly lowHorizon = new Color(0xc2d5e3);
-  private readonly highHorizon = new Color(0x638fb8);
-  private readonly lowFog = new Color(0xb6cad9);
-  private readonly highFog = new Color(0x4a729e);
+  private readonly lowZenith = new Color(0x0a2960);
+  private readonly highZenith = new Color(0x030c20);
+  private readonly lowMid = new Color(0x2b6cb8);
+  private readonly highMid = new Color(0x0f356b);
+  private readonly lowHorizon = new Color(0x9bc4e2);
+  private readonly highHorizon = new Color(0x4d7fb2);
+  private readonly lowFog = new Color(0x94bede);
+  private readonly highFog = new Color(0x3d6d9e);
 
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
@@ -1175,7 +1258,7 @@ export class FlightScene {
     try {
       const canvas = document.createElement('canvas');
       const glOpts: WebGLContextAttributes = {
-        antialias: false,
+        antialias: this.qualityProfile.antialias,
         alpha: false,
         depth: true,
         stencil: false,
@@ -1186,7 +1269,7 @@ export class FlightScene {
         renderer = new WebGLRenderer({
           canvas,
           context: gl,
-          antialias: false,
+          antialias: this.qualityProfile.antialias,
           powerPreference: 'high-performance',
           alpha: false,
           stencil: false
@@ -1213,10 +1296,14 @@ export class FlightScene {
       renderer = null;
     }
     this.renderer = renderer;
+    const maxCapAniso = renderer ? renderer.capabilities.getMaxAnisotropy() : 1;
+    this.hardwareAnisotropy = Math.min(this.qualityProfile.anisotropy, Math.max(1, maxCapAniso));
+    const ctxAttrs = renderer ? renderer.getContext().getContextAttributes() : null;
+    this.antialiasEnabled = Boolean(ctxAttrs?.antialias);
 
     this.scene = new Scene();
-    this.scene.background = new Color(0x467db8);
-    this.fog = new FogExp2(0xb6cad9, 0.000045);
+    this.scene.background = new Color(0x2b6cb8);
+    this.fog = new FogExp2(0x94bede, 0.000021);
     this.scene.fog = this.fog;
 
     this.camera = new PerspectiveCamera(
@@ -1232,11 +1319,12 @@ export class FlightScene {
     this.terrain = createAtmosphericTerrain(
       SUN_DIR_WORLD,
       this.lowHorizon,
-      this.qualityProfile.terrainGridOpacity
+      this.qualityProfile.terrainGridOpacity,
+      this.hardwareAnisotropy
     );
     this.scene.add(this.terrain.mesh);
 
-    this.runwayGroup = createRunwayGroup();
+    this.runwayGroup = createRunwayGroup(this.hardwareAnisotropy);
     this.scene.add(this.runwayGroup);
 
     this.cloudDeck = createCloudDeck();
@@ -1311,7 +1399,9 @@ export class FlightScene {
       geometries: info?.memory.geometries ?? 0,
       textures: info?.memory.textures ?? 0,
       drsScale: this.drsScale,
-      gpuMs: this.gpuMsEma
+      gpuMs: this.gpuMsEma,
+      antialias: this.antialiasEnabled,
+      anisotropy: this.hardwareAnisotropy
     };
   }
 
@@ -1372,11 +1462,24 @@ export class FlightScene {
     }
   }
 
-  /** 根据主线程实测帧间隔 EMA 自动调节 DRS 像素倍率与低开销云层预算 */
+  /**
+   * 清晰度优先自适应 DRS：
+   * - 60 FPS 满帧下严禁主动降分辨率（drsScale 恒为 1.0）；
+   * - 仅当帧间隔连续 3 个检查周期（~2.1s）持续劣于 21ms（即真实帧率持续掉出 48 FPS）才温和介入，下限不低于 0.72。
+   */
   public updateAdaptivePerformance(frameIntervalEmaMs: number, nowMs: number): void {
-    if (nowMs - this.lastDrsAdjustMs < 550) return;
-    const nextScale = computeAdaptiveRenderScale(this.drsScale, frameIntervalEmaMs, 0.52, 1.0);
-    if (Math.abs(nextScale - this.drsScale) < 0.04) return;
+    if (nowMs - this.lastDrsAdjustMs < 700) return;
+    if (frameIntervalEmaMs > 21) {
+      this.drsSlowStreak++;
+      if (this.drsSlowStreak < 3) {
+        this.lastDrsAdjustMs = nowMs;
+        return;
+      }
+    } else {
+      this.drsSlowStreak = 0;
+    }
+    const nextScale = computeAdaptiveRenderScale(this.drsScale, frameIntervalEmaMs, 0.72, 1.0);
+    if (Math.abs(nextScale - this.drsScale) < 0.03) return;
     this.lastDrsAdjustMs = nowMs;
     this.drsScale = nextScale;
     this.applyEffectivePixelRatio();
@@ -1391,7 +1494,7 @@ export class FlightScene {
     if (!this.renderer) return;
     const dpr = window.devicePixelRatio || 1;
     const baseRatio = Math.min(dpr, this.qualityProfile.maxPixelRatio);
-    const targetRatio = Math.max(0.5, Number((baseRatio * this.drsScale).toFixed(2)));
+    const targetRatio = Math.max(0.72, Number((baseRatio * this.drsScale).toFixed(2)));
     if (Math.abs(targetRatio - this.appliedPixelRatio) >= 0.05) {
       this.appliedPixelRatio = targetRatio;
       this.renderer.setPixelRatio(targetRatio);
@@ -1443,7 +1546,7 @@ export class FlightScene {
   private getOrCreateSkinTexture(kind: AirframeKind): CanvasTexture | null {
     let tex = this.skinTextureCache.get(kind) ?? null;
     if (!tex) {
-      tex = createAirframePanelTexture(kind);
+      tex = createAirframePanelTexture(kind, this.hardwareAnisotropy);
       if (tex) this.skinTextureCache.set(kind, tex);
     }
     return tex;
@@ -1518,17 +1621,18 @@ export class FlightScene {
       this.missileInstancedMesh = inst;
       this.missileMat = missileMat;
 
-      // 导弹共享单 DC 体积火焰几何（仅燃烧时 visible）
+      // 导弹共享单 DC 体积火焰几何（带 aColorMetal 内核属性，仅燃烧时 visible）
       const mLen = isMr ? 3.5 : 2.85;
       const mRad = isMr ? 0.11 : 0.088;
       const flameLen = 3.2;
-      const sharedFlameGeo = new CylinderGeometry(mRad * 1.9, mRad * 0.25, flameLen, 10, 6, true);
-      const uvAttr = sharedFlameGeo.getAttribute('uv');
+      const rawFlameGeo = new CylinderGeometry(mRad * 1.9, mRad * 0.25, flameLen, 10, 6, true);
+      const uvAttr = rawFlameGeo.getAttribute('uv');
       for (let k = 0; k < uvAttr.count; k++) {
         uvAttr.setY(k, 1.0 - uvAttr.getY(k));
       }
-      sharedFlameGeo.rotateX(-Math.PI / 2);
-      sharedFlameGeo.translate(0, 0, mLen * 0.5 + flameLen * 0.5);
+      rawFlameGeo.rotateX(-Math.PI / 2);
+      rawFlameGeo.translate(0, 0, mLen * 0.5 + flameLen * 0.5);
+      const sharedFlameGeo = mergeStaticGeometries([{ geometry: rawFlameGeo, color: 0xffffff }], true);
 
       for (let i = 0; i < targetVehicleCount; i++) {
         const { material: fMat, uniforms: fUni } = createAfterburnerPlumeMaterial();
@@ -1659,7 +1763,8 @@ export class FlightScene {
     this.skyDome.uniforms.uMidColor.value.copy(this.lowMid).lerp(this.highMid, skyMix);
     this.skyDome.uniforms.uHorizonColor.value.copy(this.lowHorizon).lerp(this.highHorizon, skyMix);
     this.fog.color.copy(this.lowFog).lerp(this.highFog, skyMix);
-    this.fog.density = 0.000046 - skyMix * 0.000024;
+    // 显著削减 2000~6000m 中空灰白雾浓度，保留清晰立体的地貌层次与远距空气透视
+    this.fog.density = 0.000021 - skyMix * 0.000013;
     (this.scene.background as Color).copy(this.skyDome.uniforms.uMidColor.value);
 
     this.terrain.uniforms.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);

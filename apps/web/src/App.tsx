@@ -1572,7 +1572,7 @@ export const App: React.FC = () => {
                         data-testid="btn-quality-tier"
                         onClick={() => setQualityTier((t) => (t === 'standard' ? 'eco' : 'standard'))}
                       >
-                        画质：{qualityTier === 'standard' ? '标准 (DRS)' : '省电 1.0x'}
+                        画质：{qualityTier === 'standard' ? '标准 HD (MSAA)' : '省电 1.0x'}
                       </button>
                       <button
                         type="button"

@@ -17,9 +17,11 @@ import {
   resolveQualityProfile
 } from '../src/render/FlightScene.js';
 import {
+  ACES_TONEMAP_GLSL,
   createAfterburnerPlumeMaterial,
   createFighterRig,
   createMergedMissileGeometry,
+  createMilitaryAirframeMaterial,
   mergeStaticGeometries
 } from '../src/render/airframeBuilder.js';
 import {
@@ -35,19 +37,26 @@ import {
 } from '../src/App.js';
 
 describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Tokens', () => {
-  it('1. resolveQualityProfile enforces low-end mobile pixelRatio, cloud instance count, and eco wingtip trail budget', () => {
+  it('1. resolveQualityProfile unlocks retina DPR (2.5x), hardware MSAA & anisotropy on standard tier while preserving eco 1.0x tier', () => {
     const desktopStd = resolveQualityProfile('standard', false);
     const mobileStd = resolveQualityProfile('standard', true);
     const mobileEco = resolveQualityProfile('eco', true);
     const desktopEco = resolveQualityProfile('eco', false);
 
-    expect(desktopStd.maxPixelRatio).toBeLessThanOrEqual(1.5);
-    expect(mobileStd.maxPixelRatio).toBeLessThanOrEqual(1.25);
+    // 标准高清档：移动端与桌面端均对齐原生视网膜清晰度 + MSAA + 4x 各向异性过滤
+    expect(desktopStd.maxPixelRatio).toBe(2.5);
+    expect(mobileStd.maxPixelRatio).toBe(2.5);
+    expect(desktopStd.antialias).toBe(true);
+    expect(mobileStd.antialias).toBe(true);
+    expect(desktopStd.anisotropy).toBe(4);
+    expect(mobileStd.anisotropy).toBe(4);
     expect(mobileStd.cloudCount).toBeLessThan(desktopStd.cloudCount);
     expect(mobileStd.enableWingtipTrails).toBe(true);
 
+    // 省电档：维持 1.0x 低像素倍率供弱机切换
     expect(mobileEco.maxPixelRatio).toBe(1.0);
     expect(desktopEco.maxPixelRatio).toBe(1.0);
+    expect(mobileEco.antialias).toBe(false);
     expect(mobileEco.cloudCount).toBeLessThan(mobileStd.cloudCount);
     expect(mobileEco.enableWingtipTrails).toBe(false);
   });
@@ -155,7 +164,8 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     missileGeo.dispose();
   });
 
-  it('5. Single-draw-call volumetric afterburner shader uses AdditiveBlending, zero depthWrite, and procedural Mach diamond uniforms', () => {
+  it('5. Single-draw-call volumetric afterburner & airframe shaders include single-pass ACES tonemapping and Mach diamond layering', () => {
+    expect(ACES_TONEMAP_GLSL).toContain('acesToneMap');
     const { material, uniforms } = createAfterburnerPlumeMaterial();
     expect(material).toBeInstanceOf(ShaderMaterial);
     expect(material.transparent).toBe(true);
@@ -166,14 +176,19 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     expect(uniforms.uAfterburner.value).toBe(0);
     expect(material.fragmentShader).toContain('machDiamond');
     expect(material.fragmentShader).toContain('uAfterburner');
+    expect(material.fragmentShader).toContain('acesToneMap');
     material.dispose();
+
+    const afMat = createMilitaryAirframeMaterial(null, new Vector3(0.5, 0.6, 0.5), new Color(0x94bede), 0.00002);
+    expect(afMat.fragmentShader).toContain('acesToneMap');
+    afMat.dispose();
   });
 
-  it('6. HudCanvas enforces alpha:true without desynchronized:true and computes bounded G-LOC vignette & cockpit buffet', () => {
+  it('6. HudCanvas enforces alpha:true without desynchronized:true, aligns mobile high DPR up to 2.5x, and computes bounded G-LOC & buffet', () => {
     expect(HUD_CONTEXT_ATTRIBUTES.alpha).toBe(true);
     expect('desynchronized' in HUD_CONTEXT_ATTRIBUTES).toBe(false);
 
-    // 拦截 canvas.getContext 调用，硬性验证绝不会传入 desynchronized: true
+    // 拦截 canvas.getContext 调用，硬性验证绝不会传入 desynchronized: true，且移动端 DPR=2.5 下画布对齐原生锐度
     const mockCtx = {
       setTransform: vi.fn(),
       clearRect: vi.fn()
@@ -188,7 +203,7 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     } as unknown as HTMLCanvasElement;
 
     const origWin = (globalThis as { window?: unknown }).window;
-    (globalThis as { window?: unknown }).window = { devicePixelRatio: 2 };
+    (globalThis as { window?: unknown }).window = { devicePixelRatio: 2.75 };
     try {
       const hud = new HudCanvas(mockCanvas);
       expect(getContextSpy).toHaveBeenCalledTimes(1);
@@ -196,6 +211,9 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
       expect(ctxType).toBe('2d');
       expect(ctxOpts).toEqual({ alpha: true });
       expect((ctxOpts as Record<string, unknown>).desynchronized).toBeUndefined();
+      // 844x390 @ min(2.75, 2.5) = 2110x975，彻底消除与 DOM 字体的清晰度割裂
+      expect(mockCanvas.width).toBe(2110);
+      expect(mockCanvas.height).toBe(975);
       hud.setVisible(false);
     } finally {
       if (origWin === undefined) delete (globalThis as { window?: unknown }).window;

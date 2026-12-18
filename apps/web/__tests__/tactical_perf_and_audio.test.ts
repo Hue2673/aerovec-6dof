@@ -53,36 +53,41 @@ describe('Performance Architecture, Tactical Mission Director, Flight Recorder &
     (trail.line.material as { dispose: () => void }).dispose();
   });
 
-  it('2. computeAdaptiveRenderScale steps down cleanly under 4x CPU throttle and recovers smoothly under headroom', () => {
+  it('2. computeAdaptiveRenderScale holds 1.0x at >=48 FPS, steps down gently below 48 FPS (min 0.72), and recovers cleanly', () => {
+    // 60 FPS / 50 FPS（<= 21ms）严禁主动降分辨率
+    expect(computeAdaptiveRenderScale(1.0, 16.7)).toBe(1.0);
+    expect(computeAdaptiveRenderScale(1.0, 20.5)).toBe(1.0);
+
+    // 严重负载 (>45ms) 温和降档并钳位于高清下限 0.72
     let scale = 1.0;
-    // 严重负载 (>62ms) 快速降档并钳位于 minScale
     for (let i = 0; i < 6; i++) {
-      scale = computeAdaptiveRenderScale(scale, 95, 0.52, 1.0);
+      scale = computeAdaptiveRenderScale(scale, 65, 0.72, 1.0);
     }
-    expect(scale).toBe(0.52);
+    expect(scale).toBe(0.72);
 
-    // 舒适滞回区间 [21ms, 36ms] 保持稳定防抖动
-    const held = computeAdaptiveRenderScale(scale, 28, 0.52, 1.0);
-    expect(held).toBe(0.52);
+    // 舒适滞回区间 [18.5ms, 21ms] 保持稳定防抖动
+    const held = computeAdaptiveRenderScale(scale, 19.8, 0.72, 1.0);
+    expect(held).toBe(0.72);
 
-    // 算力充裕 (<21ms) 平滑回升至 1.0
-    for (let i = 0; i < 12; i++) {
-      scale = computeAdaptiveRenderScale(scale, 16.6, 0.52, 1.0);
+    // 算力充裕 (<=18.5ms) 平滑回升至 1.0
+    for (let i = 0; i < 8; i++) {
+      scale = computeAdaptiveRenderScale(scale, 16.6, 0.72, 1.0);
     }
     expect(scale).toBe(1.0);
 
-    // 验证 HUD 自适应合成策略：60Hz 满帧零降频，4x 重度节流降频错峰与降像素
+    // 验证 HUD 自适应合成策略：>=48 FPS 零降频 1.0x 原生视网膜，重度节流下限不低于 0.78
     const fastHud = computeHudAdaptivePolicy(16.7);
     expect(fastHud.minIntervalMs).toBe(0);
     expect(fastHud.pixelScale).toBe(1.0);
+    expect(computeHudAdaptivePolicy(20.5).pixelScale).toBe(1.0);
 
-    const midHud = computeHudAdaptivePolicy(40);
+    const midHud = computeHudAdaptivePolicy(32);
     expect(midHud.minIntervalMs).toBeGreaterThan(0);
     expect(midHud.pixelScale).toBeLessThan(1.0);
 
     const heavyHud = computeHudAdaptivePolicy(140);
     expect(heavyHud.minIntervalMs).toBeGreaterThan(midHud.minIntervalMs);
-    expect(heavyHud.pixelScale).toBeLessThanOrEqual(midHud.pixelScale);
+    expect(heavyHud.pixelScale).toBe(0.78);
   });
 
   it('3. MissionDirector computes DLZ/shootCue, Master Warnings, and grades live combat/maneuver missions accurately', () => {

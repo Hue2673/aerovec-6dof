@@ -147,21 +147,21 @@ export interface HudAdaptivePolicy {
 }
 
 /**
- * 纯函数计算 HUD 自适应合成策略：
- * 在高帧率下零降频零缩放；在低配 Android / 4x CPU 节流下自动降低 2D 纹理重绘频率与像素数，
- * 让浏览器合成器在非重绘帧直接复用 GPU 缓存纹理，大幅解放 3D 视景帧率。
+ * 纯函数计算 HUD 自适应合成策略（视网膜锐度优先）：
+ * - 流畅帧率（<= 21ms，即 >= 48 FPS）下严格 0ms 间隔与 1.0x 原生视网膜像素倍率，绝不糊字；
+ * - 仅在真实帧率持续掉出 48 FPS 以下时才温和错峰，且最低像素倍率不低于 0.78，确保刻度始终清晰可读。
  */
 export function computeHudAdaptivePolicy(frameIntervalEmaMs: number): HudAdaptivePolicy {
-  if (!Number.isFinite(frameIntervalEmaMs) || frameIntervalEmaMs <= 26) {
+  if (!Number.isFinite(frameIntervalEmaMs) || frameIntervalEmaMs <= 21) {
     return { minIntervalMs: 0, pixelScale: 1.0 };
   }
-  if (frameIntervalEmaMs <= 48) {
-    return { minIntervalMs: 32, pixelScale: 0.85 };
+  if (frameIntervalEmaMs <= 38) {
+    return { minIntervalMs: 24, pixelScale: 0.92 };
   }
-  if (frameIntervalEmaMs <= 85) {
-    return { minIntervalMs: 75, pixelScale: 0.7 };
+  if (frameIntervalEmaMs <= 75) {
+    return { minIntervalMs: 55, pixelScale: 0.84 };
   }
-  return { minIntervalMs: 115, pixelScale: 0.65 };
+  return { minIntervalMs: 90, pixelScale: 0.78 };
 }
 
 /**
@@ -224,6 +224,11 @@ export function computeFpmScreenOffset(
   };
 }
 
+/** 正交细线与边框半像素对齐：在视网膜高 DPR 下使衍射绿线刀削般锐利，无虚边重影 */
+function snapHalf(v: number): number {
+  return Math.round(v) + 0.5;
+}
+
 function strokeOutlined(ctx: CanvasRenderingContext2D, color: string, lineWidth: number): void {
   ctx.strokeStyle = HUD_OUTLINE;
   ctx.lineWidth = lineWidth + 1.4;
@@ -276,6 +281,7 @@ export class HudCanvas {
   private minIntervalMs = 0;
   private pixelScale = 1.0;
   private lastPolicyAdjustMs = 0;
+  private slowPolicyStreak = 0;
   private dirty = true;
 
   private cachedBannerKey = '';
@@ -368,10 +374,19 @@ export class HudCanvas {
   }
 
   public updateAdaptivePolicy(frameIntervalEmaMs: number, nowMs: number): void {
-    if (nowMs - this.lastPolicyAdjustMs < 1200) return;
+    if (nowMs - this.lastPolicyAdjustMs < 900) return;
+    if (frameIntervalEmaMs > 21) {
+      this.slowPolicyStreak++;
+      if (this.slowPolicyStreak < 3) {
+        this.lastPolicyAdjustMs = nowMs;
+        return;
+      }
+    } else {
+      this.slowPolicyStreak = 0;
+    }
     const next = computeHudAdaptivePolicy(frameIntervalEmaMs);
     this.minIntervalMs = next.minIntervalMs;
-    if (Math.abs(next.pixelScale - this.pixelScale) >= 0.14) {
+    if (Math.abs(next.pixelScale - this.pixelScale) >= 0.06) {
       this.lastPolicyAdjustMs = nowMs;
       this.pixelScale = next.pixelScale;
       this.applyCanvasBufferSize();
@@ -379,8 +394,8 @@ export class HudCanvas {
   }
 
   private applyCanvasBufferSize(): void {
-    const nextDpr = Math.max(0.65, Number((this.baseDpr * this.pixelScale).toFixed(2)));
-    if (Math.abs(nextDpr - this.effectiveDpr) >= 0.06 || this.canvas.width === 0) {
+    const nextDpr = Math.max(0.78, Number((this.baseDpr * this.pixelScale).toFixed(2)));
+    if (Math.abs(nextDpr - this.effectiveDpr) >= 0.05 || this.canvas.width === 0) {
       this.effectiveDpr = nextDpr;
       this.canvas.width = Math.max(1, Math.round(this.width * this.effectiveDpr));
       this.canvas.height = Math.max(1, Math.round(this.height * this.effectiveDpr));
@@ -411,11 +426,11 @@ export class HudCanvas {
 
   public resize(cssWidth: number, cssHeight: number): void {
     if (cssWidth <= 0 || cssHeight <= 0) return;
-    const isCompact = cssWidth <= 980 || cssHeight <= 520;
-    this.baseDpr = isCompact ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.25);
+    // 解除移动端 1.0x 死锁：移动与桌面均对齐原生视网膜 DPR（最高 2.5x），与 DOM 顶栏字体处于同一锐度梯队
+    this.baseDpr = Math.min(window.devicePixelRatio || 1, 2.5);
     this.width = cssWidth;
     this.height = cssHeight;
-    this.effectiveDpr = Math.max(0.65, Number((this.baseDpr * this.pixelScale).toFixed(2)));
+    this.effectiveDpr = Math.max(0.78, Number((this.baseDpr * this.pixelScale).toFixed(2)));
     this.canvas.width = Math.max(1, Math.round(cssWidth * this.effectiveDpr));
     this.canvas.height = Math.max(1, Math.round(cssHeight * this.effectiveDpr));
     this.layout = this.computeLayout(cssWidth, cssHeight);
@@ -474,25 +489,29 @@ export class HudCanvas {
     const minAltTick = Math.max(0, Math.floor((altM - 800) / 100) * 100);
     const maxAltTick = Math.min(30000, Math.ceil((altM + 800) / 100) * 100);
 
-    // 合并左右竖脊与全部动态刻度线为 1 次 stroke
+    // 合并左右竖脊与全部动态刻度线为 1 次 stroke（半像素对齐保证线条刀削般锐利）
+    const lBarSnap = snapHalf(lBarX);
+    const rBarSnap = snapHalf(rBarX);
     ctx.beginPath();
-    ctx.moveTo(lBarX, tapeTop);
-    ctx.lineTo(lBarX, tapeBot);
-    ctx.moveTo(rBarX, tapeTop);
-    ctx.lineTo(rBarX, tapeBot);
+    ctx.moveTo(lBarSnap, Math.round(tapeTop));
+    ctx.lineTo(lBarSnap, Math.round(tapeBot));
+    ctx.moveTo(rBarSnap, Math.round(tapeTop));
+    ctx.lineTo(rBarSnap, Math.round(tapeBot));
     for (let s = minSpdTick; s <= maxSpdTick; s += 10) {
       const y = L.cy - (s - airspeed) * spdPxPerUnit;
       if (y < tapeTop || y > tapeBot) continue;
       const major = s % 50 === 0;
-      ctx.moveTo(lBarX, y);
-      ctx.lineTo(lBarX - (major ? 7 : 3.5), y);
+      const sy = snapHalf(y);
+      ctx.moveTo(lBarSnap, sy);
+      ctx.lineTo(lBarSnap - (major ? 7 : 3.5), sy);
     }
     for (let a = minAltTick; a <= maxAltTick; a += 100) {
       const y = L.cy - (a - altM) * altPxPerUnit;
       if (y < tapeTop || y > tapeBot) continue;
       const major = a % 500 === 0;
-      ctx.moveTo(rBarX, y);
-      ctx.lineTo(rBarX + (major ? 7 : 3.5), y);
+      const sy = snapHalf(y);
+      ctx.moveTo(rBarSnap, sy);
+      ctx.lineTo(rBarSnap + (major ? 7 : 3.5), sy);
     }
     ctx.strokeStyle = HUD_GREEN_TICK;
     ctx.lineWidth = 1.1;
@@ -545,35 +564,44 @@ export class HudCanvas {
     ctx.closePath();
     ctx.fill();
 
-    // 单批描边：航向框 + 航向三角游标 + 左右尖角读数框 + 中央机头水线 (-W-)
+    // 单批描边：航向框 + 航向三角游标 + 左右尖角读数框 + 中央机头水线 (-W-)（正交边框半像素对齐）
+    const hdgBoxX = snapHalf(L.cx - 22);
+    const hdgBoxY = snapHalf(L.topTapeY + 4);
+    const lxS = snapHalf(L.leftX);
+    const lxEndS = snapHalf(L.leftX + L.boxW);
+    const rxS = snapHalf(L.rightX);
+    const rxEndS = snapHalf(L.rightX + L.boxW);
+    const cyTopS = snapHalf(L.cy - boxHalfH);
+    const cyBotS = snapHalf(L.cy + boxHalfH);
+    const cyS = snapHalf(L.cy);
     ctx.beginPath();
-    ctx.rect(L.cx - 22, L.topTapeY + 4, 44, 17);
+    ctx.rect(hdgBoxX, hdgBoxY, 44, 17);
     ctx.moveTo(L.cx, L.topTapeY + 1);
     ctx.lineTo(L.cx - 3.5, L.topTapeY + 4);
     ctx.lineTo(L.cx + 3.5, L.topTapeY + 4);
     ctx.closePath();
     // 左框
-    ctx.moveTo(L.leftX, L.cy - boxHalfH);
-    ctx.lineTo(L.leftX + L.boxW, L.cy - boxHalfH);
-    ctx.lineTo(lBarX - 1, L.cy);
-    ctx.lineTo(L.leftX + L.boxW, L.cy + boxHalfH);
-    ctx.lineTo(L.leftX, L.cy + boxHalfH);
+    ctx.moveTo(lxS, cyTopS);
+    ctx.lineTo(lxEndS, cyTopS);
+    ctx.lineTo(lBarX - 1, cyS);
+    ctx.lineTo(lxEndS, cyBotS);
+    ctx.lineTo(lxS, cyBotS);
     ctx.closePath();
     // 右框
-    ctx.moveTo(L.rightX + L.boxW, L.cy - boxHalfH);
-    ctx.lineTo(L.rightX, L.cy - boxHalfH);
-    ctx.lineTo(rBarX + 1, L.cy);
-    ctx.lineTo(L.rightX, L.cy + boxHalfH);
-    ctx.lineTo(L.rightX + L.boxW, L.cy + boxHalfH);
+    ctx.moveTo(rxEndS, cyTopS);
+    ctx.lineTo(rxS, cyTopS);
+    ctx.lineTo(rBarX + 1, cyS);
+    ctx.lineTo(rxS, cyBotS);
+    ctx.lineTo(rxEndS, cyBotS);
     ctx.closePath();
     // 机头水线 (-W-)
-    ctx.moveTo(L.cx - 17, L.cy);
-    ctx.lineTo(L.cx - 6.5, L.cy);
-    ctx.lineTo(L.cx - 3.2, L.cy + 4.5);
-    ctx.lineTo(L.cx, L.cy);
-    ctx.lineTo(L.cx + 3.2, L.cy + 4.5);
-    ctx.lineTo(L.cx + 6.5, L.cy);
-    ctx.lineTo(L.cx + 17, L.cy);
+    ctx.moveTo(L.cx - 17, cyS);
+    ctx.lineTo(L.cx - 6.5, cyS);
+    ctx.lineTo(L.cx - 3.2, cyS + 4.5);
+    ctx.lineTo(L.cx, cyS);
+    ctx.lineTo(L.cx + 3.2, cyS + 4.5);
+    ctx.lineTo(L.cx + 6.5, cyS);
+    ctx.lineTo(L.cx + 17, cyS);
     ctx.strokeStyle = HUD_GREEN;
     ctx.lineWidth = L.baseLw;
     ctx.stroke();
@@ -741,15 +769,17 @@ export class HudCanvas {
     const pxPerHdgDeg = L.hdgW / 50;
     const baseHdg = Math.floor(hdgDeg / 5) * 5;
 
+    const topY = snapHalf(L.topTapeY);
     ctx.beginPath();
-    ctx.moveTo(L.cx - hdgHalf, L.topTapeY);
-    ctx.lineTo(L.cx + hdgHalf, L.topTapeY);
+    ctx.moveTo(Math.round(L.cx - hdgHalf), topY);
+    ctx.lineTo(Math.round(L.cx + hdgHalf), topY);
     for (let d = baseHdg - 25; d <= baseHdg + 25; d += 5) {
       const x = L.cx + (d - hdgDeg) * pxPerHdgDeg;
       if (x < L.cx - hdgHalf || x > L.cx + hdgHalf) continue;
       const major = ((d % 10) + 10) % 10 === 0;
-      ctx.moveTo(x, L.topTapeY);
-      ctx.lineTo(x, L.topTapeY - (major ? 7 : 3.5));
+      const sx = snapHalf(x);
+      ctx.moveTo(sx, topY);
+      ctx.lineTo(sx, topY - (major ? 7 : 3.5));
     }
     ctx.strokeStyle = HUD_GREEN;
     ctx.lineWidth = L.compact ? 1.15 : 1.3;
@@ -1046,7 +1076,7 @@ export class HudCanvas {
     ctx.fillRect(left, y, boxW, boxH);
     ctx.strokeStyle = style.border;
     ctx.lineWidth = isWarn ? 1.4 : 1;
-    ctx.strokeRect(left, y, boxW, boxH);
+    ctx.strokeRect(snapHalf(left), snapHalf(y), Math.round(boxW), Math.round(boxH));
     ctx.fillStyle = style.border;
     ctx.fillRect(left, y, 2.5, boxH);
 
@@ -1150,7 +1180,7 @@ export class HudCanvas {
     ctx.fillRect(x, y, w, h);
     ctx.strokeStyle = 'rgba(54, 255, 136, 0.38)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(x, y, w, h);
+    ctx.strokeRect(snapHalf(x), snapHalf(y), Math.round(w), Math.round(h));
 
     const r = compact ? 13 : 16;
     const rcx = x + r + 8;
@@ -1210,7 +1240,7 @@ export class HudCanvas {
     ctx.fillRect(x, y, w, h);
     ctx.strokeStyle = 'rgba(54, 255, 136, 0.38)';
     ctx.lineWidth = 1;
-    ctx.strokeRect(x, y, w, h);
+    ctx.strokeRect(snapHalf(x), snapHalf(y), Math.round(w), Math.round(h));
 
     this.setFont(this.layout.fontSmall);
     ctx.textAlign = 'left';
