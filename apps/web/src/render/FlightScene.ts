@@ -1,36 +1,25 @@
 import {
-  BackSide,
-  BoxGeometry,
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
-  ClampToEdgeWrapping,
   Color,
   CylinderGeometry,
   DoubleSide,
   DynamicDrawUsage,
   FogExp2,
-  Group,
   InstancedMesh,
-  LessEqualDepth,
   Line,
   LineBasicMaterial,
-  LinearFilter,
-  LinearMipmapLinearFilter,
   Matrix4,
   Mesh,
   MeshBasicMaterial,
   NoToneMapping,
   OctahedronGeometry,
   PerspectiveCamera,
-  PlaneGeometry,
   Quaternion,
-  RepeatWrapping,
   RingGeometry,
-  SRGBColorSpace,
   Scene,
   ShaderMaterial,
-  SphereGeometry,
   Texture,
   Vector3,
   WebGLRenderer,
@@ -40,7 +29,6 @@ import {
 import type { AirframeKind, ScenarioRuntimeMeta } from '../scenarios/scenarioCatalog.js';
 import type { TacticalTargetScreen } from '../tactical/MissionDirector.js';
 import {
-  ACES_TONEMAP_GLSL,
   createAfterburnerPlumeMaterial,
   createAirframePanelTexture,
   createFighterRig,
@@ -48,9 +36,28 @@ import {
   createMilitaryAirframeMaterial,
   mergeStaticGeometries,
   type AfterburnerPlumeUniforms,
-  type FighterRig,
-  type StaticGeoPart
+  type FighterRig
 } from './airframeBuilder.js';
+import {
+  LIGHTING_PRESETS,
+  LIGHTING_PRESET_ORDER,
+  SEA_SURFACE_Y,
+  createDynamicOceanRig,
+  createDynamicSkyDome,
+  createWorldTerrainRig,
+  sampleVisualTerrainHeight,
+  type LightingPresetConfig,
+  type LightingPresetId,
+  type OceanRig,
+  type SkyDomeRig,
+  type WorldTerrainRig
+} from './worldTerrain.js';
+import {
+  createVolumetricCloudSea,
+  createWorldLandmarksRig,
+  type VolumetricCloudRig,
+  type WorldLandmarksRig
+} from './worldLandmarks.js';
 import {
   MAX_TELEMETRY_TARGETS,
   MAX_TELEMETRY_VEHICLES,
@@ -61,10 +68,12 @@ import {
   TARGET_BLOCK_STRIDE,
   TF_F_AB_MASK,
   TF_F_ALPHA,
+  TF_F_ALT,
   TF_F_DELTA_A,
   TF_F_DELTA_E,
   TF_F_DELTA_R,
   TF_F_GEAR_DEPLOYED,
+  TF_F_MACH,
   TF_F_NOZZLE_0,
   TF_F_NOZZLE_1,
   TF_F_NOZZLE_2,
@@ -103,6 +112,14 @@ import {
   VEHICLE_BLOCK_STRIDE
 } from '../worker/simProtocol.js';
 
+export {
+  LIGHTING_PRESETS,
+  LIGHTING_PRESET_ORDER,
+  sampleVisualTerrainHeight,
+  type LightingPresetConfig,
+  type LightingPresetId
+};
+
 export type CameraMode = 'chase' | 'cockpit' | 'orbit' | 'missile';
 export type RenderQualityTier = 'standard' | 'eco';
 
@@ -112,6 +129,7 @@ export interface RenderQualityProfile {
   readonly antialias: boolean;
   readonly anisotropy: number;
   readonly cloudCount: number;
+  readonly forestCount: number;
   readonly enableWingtipTrails: boolean;
   readonly terrainGridOpacity: number;
 }
@@ -125,13 +143,13 @@ export interface SceneRenderInfo {
   readonly gpuMs: number | null;
   readonly antialias: boolean;
   readonly anisotropy: number;
+  readonly lightingPreset: LightingPresetId;
 }
 
 /**
- * 画质清晰度预算分层：
- * - standard（默认高清档）：移动端与桌面端均放开至原生视网膜上限 2.5x DPR + 硬件原生 MSAA + 4x 各向异性过滤，
- *   彻底对齐 DOM 字体与 3D 战机清晰度，把手机 TBDR GPU 富余算力精准换成肉眼锐度；
- * - eco（省电档）：保留 1.0x 低倍率与轻量预算供弱机切换。
+ * 画质清晰度与世界密度预算分层：
+ * - standard（默认高清档）：保留 2.5x 视网膜 DPR + 硬件 4x MSAA + 4x 各向异性 + 全量山脉/海面/地标/林带/立体云/精良座舱；
+ * - eco（省电档）：保留主山脉与海面轮廓，缩减林带与云团实例数并回落至 1.0x DPR 供弱机切换。
  */
 export function resolveQualityProfile(
   tier: RenderQualityTier,
@@ -143,7 +161,8 @@ export function resolveQualityProfile(
       maxPixelRatio: 1.0,
       antialias: false,
       anisotropy: 2,
-      cloudCount: 4,
+      cloudCount: 8,
+      forestCount: 70,
       enableWingtipTrails: false,
       terrainGridOpacity: 0.12
     };
@@ -154,7 +173,8 @@ export function resolveQualityProfile(
       maxPixelRatio: 2.5,
       antialias: true,
       anisotropy: 4,
-      cloudCount: 8,
+      cloudCount: 18,
+      forestCount: 200,
       enableWingtipTrails: true,
       terrainGridOpacity: 0.14
     };
@@ -164,7 +184,8 @@ export function resolveQualityProfile(
     maxPixelRatio: 2.5,
     antialias: true,
     anisotropy: 4,
-    cloudCount: 12,
+    cloudCount: 24,
+    forestCount: 260,
     enableWingtipTrails: true,
     terrainGridOpacity: 0.15
   };
@@ -219,9 +240,44 @@ export function computeCockpitBuffetOffset(
 }
 
 /**
- * O(1) 镜像滑动窗口局部锚点航迹：
- * - 分配 2x 容量连续 Float32Array；满环推进仅写入 1 个新顶点并通过 addUpdateRange 局部上传 12 字节；
- * - 仅每经过 capacity 次采样或跨出 16km 锚点区才压缩一次，彻底消除每帧 O(N) 拷贝与整段 VBO 上传。
+ * 计算平滑钳位的座舱高 G 压椅、滚转微移与加力推背视点微惯性目标（零堆分配，严格锁在安全包线内防止穿模）
+ */
+export function computeCockpitInertiaTarget(
+  nzG: number,
+  rollInput: number,
+  abActive: boolean,
+  throttle: number,
+  scale: number,
+  out: { x: number; y: number; z: number }
+): { x: number; y: number; z: number } {
+  // 高 G 下沉（1G 巡航严格为 0，拉 7G 下沉约 -0.036*s，负 G 微微上浮 <= +0.018*s）
+  const gDelta = nzG - 1.0;
+  const targetY = Math.max(-0.042, Math.min(0.018, -gDelta * 0.0058)) * scale;
+  // 加力推背微后移（<= +0.032*s）
+  const pushFactor = abActive ? 1.0 : Math.max(0, throttle - 0.55) * 0.4;
+  const targetZ = Math.max(0, Math.min(0.032, pushFactor * 0.028)) * scale;
+  // 滚转横向微惯性（<= ±0.020*s）
+  const targetX = Math.max(-0.02, Math.min(0.02, -rollInput * 0.018)) * scale;
+
+  out.x = targetX;
+  out.y = targetY;
+  out.z = targetZ;
+  return out;
+}
+
+/**
+ * 跨音速音爆水汽凝结锥强度（Mach 0.92~1.06 且高度 < 6000m）
+ */
+export function computeTransonicVaporIntensity(mach: number, altM: number): number {
+  if (!Number.isFinite(mach) || !Number.isFinite(altM)) return 0;
+  if (mach < 0.92 || mach > 1.06 || altM > 6000) return 0;
+  const machBell = 1.0 - Math.min(1, Math.abs(mach - 0.99) / 0.07);
+  const altFade = Math.max(0, Math.min(1, 1.0 - altM / 6000));
+  return machBell * machBell * (0.45 + 0.55 * altFade);
+}
+
+/**
+ * O(1) 镜像滑动窗口局部锚点航迹
  */
 export interface AnchoredTrail {
   readonly line: Line;
@@ -251,38 +307,13 @@ interface VehicleSlot {
   visible: boolean;
 }
 
-interface SkyDomeRig {
-  readonly mesh: Mesh;
-  readonly uniforms: {
-    uZenithColor: { value: Color };
-    uMidColor: { value: Color };
-    uHorizonColor: { value: Color };
-    uGroundColor: { value: Color };
-    uSunDir: { value: Vector3 };
-  };
-}
-
-interface TerrainRig {
-  readonly mesh: Mesh;
-  readonly uniforms: {
-    uMap: { value: Texture | null };
-    uHasMap: { value: number };
-    uHorizonColor: { value: Color };
-    uSunDir: { value: Vector3 };
-    uFogDensity: { value: number };
-    uGridOpacity: { value: number };
-    uTileOrigin: { value: Vector3 };
-  };
-}
-
 const FIGHTER_TRAIL_POINTS = 200;
 const WINGTIP_TRAIL_POINTS = 72;
 const VEHICLE_TRAIL_POINTS = 150;
-const TERRAIN_TILE_M = 800;
-const CLOUD_WRAP_M = 16000;
-const MAX_CLOUD_INSTANCES = 12;
+const MAX_CLOUD_INSTANCES = 24;
+const MAX_FOREST_INSTANCES = 260;
+const OCEAN_SNAP_Z_M = 2000;
 const TRAIL_REANCHOR_DIST_M = 16000;
-const SUN_DIR_WORLD = new Vector3(0.58, 0.56, 0.59).normalize();
 
 const TEXTURE_SLOTS = [
   'map',
@@ -322,7 +353,6 @@ export function disposeObjectTree(
             textures.add(tex as Texture);
           }
         }
-        // 同时清理自定义 ShaderMaterial uniforms 中引用的纹理
         const uniforms = (mat as ShaderMaterial).uniforms;
         if (uniforms && typeof uniforms === 'object') {
           for (const key in uniforms) {
@@ -359,594 +389,6 @@ export function nedQuatToThree(
   out: Quaternion
 ): Quaternion {
   return out.set(q2, -q3, -q1, q0).normalize();
-}
-
-function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] | null {
-  if (typeof document === 'undefined') return null;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d');
-  if (!ctx) return null;
-  return [c, ctx];
-}
-
-/**
- * 512x512 高清冷峻战区地貌纹理（深绿针叶林带、岩灰山脊、规整农田色块、干线公路脉络与精细颗粒肌理）
- * 启用三线性过滤（LinearMipmapLinearFilter）+ 各向异性过滤，消除中低空地面灰浆感。
- */
-function createTerrainTexture(maxAnisotropy = 4): CanvasTexture | null {
-  const size = 512;
-  const pair = makeCanvas(size, size);
-  if (!pair) return null;
-  const [canvas, ctx] = pair;
-
-  // 冷峻高加索/高原基调（避免偏灰偏白）
-  ctx.fillStyle = '#33423a';
-  ctx.fillRect(0, 0, size, size);
-
-  // 1. 宏观林地/草甸/岩脊地貌色块（高对比层次）
-  const palette = [
-    '#293b32',
-    '#3e4d3b',
-    '#4c5543',
-    '#24332d',
-    '#555a4a',
-    '#36483e',
-    '#5f614f',
-    '#2d3d38'
-  ];
-  let seed = 918273;
-  const nextRand = () => {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    return seed;
-  };
-  for (let i = 0; i < 120; i++) {
-    const r0 = nextRand();
-    const x = r0 % size;
-    const y = (r0 >>> 9) % size;
-    const w = 28 + ((r0 >>> 18) % 92);
-    const h = 24 + ((r0 >>> 23) % 86);
-    ctx.fillStyle = palette[i % palette.length]!;
-    ctx.globalAlpha = 0.72;
-    ctx.fillRect(x, y, w, h);
-    if (x + w > size) ctx.fillRect(x - size, y, w, h);
-    if (y + h > size) ctx.fillRect(x, y - size, w, h);
-    if (x + w > size && y + h > size) ctx.fillRect(x - size, y - size, w, h);
-  }
-
-  // 2. 山脊斜坡明暗脉络与河谷暗带
-  ctx.globalAlpha = 0.32;
-  for (let i = 0; i < 18; i++) {
-    const r0 = nextRand();
-    const x0 = r0 % size;
-    const y0 = (r0 >>> 10) % size;
-    const len = 80 + ((r0 >>> 19) % 140);
-    ctx.strokeStyle = i % 2 === 0 ? '#18221e' : '#747a66';
-    ctx.lineWidth = 4 + (i % 4) * 2;
-    ctx.beginPath();
-    ctx.moveTo(x0, y0);
-    ctx.lineTo(x0 + len, y0 + ((i % 3) - 1) * 44);
-    ctx.stroke();
-  }
-
-  // 3. 清晰干线公路与农田田界脉络
-  ctx.globalAlpha = 0.34;
-  ctx.strokeStyle = '#8b8874';
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  for (let i = 0; i < 8; i++) {
-    const pos = i * 64 + 19;
-    ctx.moveTo(0, pos + 0.5);
-    ctx.lineTo(size, pos + 0.5);
-    ctx.moveTo(pos + 0.5, 0);
-    ctx.lineTo(pos + 0.5, size);
-  }
-  ctx.stroke();
-
-  // 4. 高频细颗粒地貌微影（提供清晰锐利的低空速度纹理与高空质感）
-  ctx.globalAlpha = 1;
-  for (let i = 0; i < 4200; i++) {
-    const r0 = nextRand();
-    const x = r0 % size;
-    const y = (r0 >>> 9) % size;
-    ctx.fillStyle =
-      i % 3 === 0
-        ? 'rgba(12,18,15,0.30)'
-        : i % 3 === 1
-          ? 'rgba(176,188,162,0.16)'
-          : 'rgba(24,38,30,0.22)';
-    ctx.fillRect(x, y, 2, 2);
-  }
-
-  const tex = new CanvasTexture(canvas);
-  tex.colorSpace = SRGBColorSpace;
-  tex.minFilter = LinearMipmapLinearFilter;
-  tex.magFilter = LinearFilter;
-  tex.anisotropy = Math.min(4, Math.max(1, maxAnisotropy));
-  tex.wrapS = RepeatWrapping;
-  tex.wrapT = RepeatWrapping;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/**
- * 单 Pass 双频细节大气海天融合地形（合并地表 + 双频近远地貌 + 淡战术经纬网 + 单 Pass ACES = 1 Draw Call！）
- * - 中景宏观采样 + 近景精细采样叠加，打破高空灰浆平铺感并保持低空锐利度；
- * - 适度通透的冷蓝地平线薄雾，保留 2000~6000m 中空地貌清晰立体层次。
- */
-function createAtmosphericTerrain(
-  sunDir: Vector3,
-  horizonColor: Color,
-  gridOpacity: number,
-  maxAnisotropy = 4
-): TerrainRig {
-  const groundTex = createTerrainTexture(maxAnisotropy);
-  const geo = new PlaneGeometry(92000, 92000, 24, 24);
-  geo.rotateX(-Math.PI / 2);
-
-  const uniforms = {
-    uMap: { value: groundTex },
-    uHasMap: { value: groundTex ? 1.0 : 0.0 },
-    uHorizonColor: { value: horizonColor.clone() },
-    uSunDir: { value: sunDir.clone().normalize() },
-    uFogDensity: { value: 0.000021 },
-    uGridOpacity: { value: gridOpacity },
-    uTileOrigin: { value: new Vector3(0, 0, 0) }
-  };
-
-  const mat = new ShaderMaterial({
-    uniforms,
-    vertexShader: `
-      uniform vec3 uHorizonColor;
-      uniform vec3 uSunDir;
-      uniform float uFogDensity;
-      uniform float uGridOpacity;
-      uniform vec3 uTileOrigin;
-      varying vec2 vWorldXZ;
-      varying vec3 vHazeCol;
-      varying float vFogMix;
-      varying float vDetailFade;
-      varying float vGridFade;
-      varying float vGridLineW;
-      varying float vMacroShade;
-      void main() {
-        vec4 wp = modelMatrix * vec4(position, 1.0);
-        vec3 toVert = wp.xyz - cameraPosition;
-        float dist = length(toVert);
-        vec3 viewDir = toVert / max(dist, 0.001);
-
-        vec2 wxz = wp.xz + uTileOrigin.xz;
-        vWorldXZ = wxz;
-        // 宏观山脊与河谷明暗起伏（零额外纹理开销）
-        float ridgeA = sin(wxz.x * 0.00034 + cos(wxz.y * 0.00027) * 1.4);
-        float ridgeB = cos(wxz.y * 0.00046 - wxz.x * 0.00021);
-        vMacroShade = 0.86 + 0.22 * (0.55 * ridgeA + 0.45 * ridgeB);
-
-        float sunAmt = max(dot(viewDir, uSunDir), 0.0);
-        float s2 = sunAmt * sunAmt;
-        vHazeCol = uHorizonColor + vec3(0.18, 0.14, 0.08) * (s2 * s2 * s2);
-
-        float fd = uFogDensity * dist;
-        float expFog = 1.0 - 1.0 / (1.0 + fd * (1.0 + 0.45 * fd));
-        float horizonBlend = smoothstep(30000.0, 45000.0, dist);
-        vFogMix = clamp(max(expFog, horizonBlend), 0.0, 1.0);
-
-        vDetailFade = clamp(1.0 - smoothstep(1800.0, 13500.0, dist), 0.0, 1.0);
-        vGridFade = clamp(1.0 - dist * 0.00008, 0.0, 1.0) * uGridOpacity;
-        vGridLineW = clamp(dist * 0.0011, 1.0, 5.5);
-
-        gl_Position = projectionMatrix * viewMatrix * wp;
-      }
-    `,
-    fragmentShader: `
-      uniform sampler2D uMap;
-      uniform float uHasMap;
-      varying vec2 vWorldXZ;
-      varying vec3 vHazeCol;
-      varying float vFogMix;
-      varying float vDetailFade;
-      varying float vGridFade;
-      varying float vGridLineW;
-      varying float vMacroShade;
-      ${ACES_TONEMAP_GLSL}
-
-      void main() {
-        vec3 col = vec3(0.22, 0.30, 0.25);
-        if (uHasMap > 0.5) {
-          // 双频细节采样：中景宏观地貌色块（山脊/林地/路网）+ 近景精细肌理叠加
-          vec3 macroCol = texture2D(uMap, vWorldXZ * 0.00042).rgb;
-          vec3 detailCol = texture2D(uMap, vWorldXZ * 0.00215).rgb;
-          vec3 mixed = mix(macroCol, macroCol * (0.58 + detailCol * 1.18), 0.38 + 0.52 * vDetailFade);
-          col = mixed * vMacroShade * 1.16;
-        }
-
-        if (vGridFade > 0.015) {
-          vec2 g = abs(fract(vWorldXZ * 0.002 - 0.5) - 0.5) * 500.0;
-          float lineMask = 1.0 - smoothstep(0.0, vGridLineW, min(g.x, g.y));
-          col = mix(col, vec3(0.42, 0.58, 0.54), lineMask * vGridFade * 0.45);
-        }
-
-        col = mix(col, vHazeCol, vFogMix);
-        col = acesToneMap(col * 1.06);
-        gl_FragColor = vec4(col, 1.0);
-        #include <colorspace_fragment>
-      }
-    `
-  });
-
-  const mesh = new Mesh(geo, mat);
-  mesh.frustumCulled = false;
-  return { mesh, uniforms };
-}
-
-/**
- * 预烘焙 512x1024 军用跑道高细节纹理（沥青磨损 + 接地区重胎痕 + 边线 + 斑马入口 + 瞄准点 + 中心虚线 + 36/18 编号 = 仅 1 DC！）
- * 开启三线性与各向异性过滤，低仰角进近标线锐利不发糊。
- */
-function createBakedRunwayTexture(maxAnisotropy = 4): CanvasTexture | null {
-  const pair = makeCanvas(512, 1024);
-  if (!pair) return null;
-  const [canvas, ctx] = pair;
-
-  // 跑道沥青底色与两侧肩带过渡
-  const grad = ctx.createLinearGradient(0, 0, 512, 0);
-  grad.addColorStop(0.0, '#4a5258');
-  grad.addColorStop(0.07, '#343b43');
-  grad.addColorStop(0.5, '#2d333b');
-  grad.addColorStop(0.93, '#343b43');
-  grad.addColorStop(1.0, '#4a5258');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 512, 1024);
-
-  // 水泥板块伸缩缝
-  ctx.strokeStyle = 'rgba(14, 18, 22, 0.45)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let y = 0; y < 1024; y += 32) {
-    ctx.moveTo(28, y + 0.5);
-    ctx.lineTo(484, y + 0.5);
-  }
-  for (let x = 64; x < 512; x += 64) {
-    ctx.moveTo(x + 0.5, 0);
-    ctx.lineTo(x + 0.5, 1024);
-  }
-  ctx.stroke();
-
-  // 接地区双侧起落架橡胶胎痕（两端最重，向中段柔和渐消）
-  let seed = 314159;
-  for (let i = 0; i < 240; i++) {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    const lane = i % 2 === 0 ? 228 : 284;
-    const x = lane + ((seed % 34) - 17);
-    const endPick = (seed >>> 7) & 1;
-    const yOff = (seed >>> 9) % 240;
-    const y = endPick === 0 ? 740 + yOff : 40 + yOff;
-    const h = 24 + ((seed >>> 17) % 64);
-    ctx.fillStyle = 'rgba(10, 12, 16, 0.24)';
-    ctx.fillRect(x, y, 3, h);
-  }
-
-  // 军用跑道高可见白标线
-  ctx.fillStyle = '#d5dde6';
-  // 左右连续边线
-  ctx.fillRect(34, 10, 8, 1004);
-  ctx.fillRect(470, 10, 8, 1004);
-
-  // 两端跑道入口斑马钢琴键
-  for (const baseY of [26, 948]) {
-    for (let k = -4; k <= 4; k++) {
-      if (k === 0) continue;
-      ctx.fillRect(256 + k * 42 - 11, baseY, 22, 50);
-    }
-  }
-
-  // 两端瞄准点粗白块（Touchdown Aiming Point）
-  for (const aimY of [168, 796]) {
-    ctx.fillRect(132, aimY, 44, 60);
-    ctx.fillRect(336, aimY, 44, 60);
-  }
-
-  // 中心虚线
-  for (let y = 110; y < 914; y += 54) {
-    ctx.fillRect(251, y, 10, 28);
-  }
-
-  // 南端 "36" 跑道编号
-  ctx.font = '700 42px ui-monospace, monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = '#cfd8e2';
-  ctx.fillText('36', 256, 908);
-  ctx.fillText('18', 256, 116);
-
-  const tex = new CanvasTexture(canvas);
-  tex.colorSpace = SRGBColorSpace;
-  tex.minFilter = LinearMipmapLinearFilter;
-  tex.magFilter = LinearFilter;
-  tex.anisotropy = Math.min(4, Math.max(1, maxAnisotropy));
-  tex.wrapS = ClampToEdgeWrapping;
-  tex.wrapT = ClampToEdgeWrapping;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/**
- * 2 Draw Call 高细节军用基地跑道：
- * - DC #1：预烘焙 512×1024 跑道主面（含全部标线/胎痕/编号）
- * - DC #2：跑道两侧助航灯 + 军用掩体机堡 + 空管指挥塔台（全部合批为 1 个顶点色 Mesh！）
- */
-function createRunwayGroup(maxAnisotropy = 4): Group {
-  const group = new Group();
-  const runwayLen = 3200;
-  const runwayWidth = 58;
-
-  const runwayTex = createBakedRunwayTexture(maxAnisotropy);
-  const asphaltGeo = new PlaneGeometry(runwayWidth, runwayLen);
-  asphaltGeo.rotateX(-Math.PI / 2);
-  const asphaltMat = new MeshBasicMaterial({
-    color: 0xd4dde5,
-    map: runwayTex ?? undefined,
-    fog: true
-  });
-  const asphalt = new Mesh(asphaltGeo, asphaltMat);
-  asphalt.position.set(0, 0.05, -runwayLen * 0.45);
-  group.add(asphalt);
-
-  // 合批助航灯 + 军用斜顶掩体机堡 + 指挥塔台为 1 个 Mesh
-  const propParts: StaticGeoPart[] = [];
-  const m = new Matrix4();
-  const lampCountSide = 20;
-  for (let i = 0; i < lampCountSide; i++) {
-    const z = 140 - i * 160;
-    const isEnd = i === 0 || i === lampCountSide - 1;
-    const col = isEnd ? 0x52ff98 : 0xffe49c;
-    for (const side of [-1, 1]) {
-      m.makeTranslation(side * (runwayWidth * 0.54), 0.3, z);
-      propParts.push({
-        geometry: new BoxGeometry(0.75, 0.52, 0.75),
-        matrix: m.clone(),
-        color: col,
-        metalness: 0.1
-      });
-    }
-  }
-
-  // 军用加固掩体机堡（HAS）与塔台
-  const hangars = [
-    { x: 102, z: -120, sx: 36, sy: 13, sz: 44 },
-    { x: 102, z: -210, sx: 36, sy: 13, sz: 44 },
-    { x: 102, z: -300, sx: 36, sy: 13, sz: 44 },
-    { x: -112, z: -560, sx: 42, sy: 12, sz: 34 },
-    { x: 108, z: -920, sx: 48, sy: 12, sz: 38 }
-  ];
-  for (const h of hangars) {
-    m.makeTranslation(h.x, h.sy * 0.5, h.z);
-    propParts.push({
-      geometry: new BoxGeometry(h.sx, h.sy, h.sz),
-      matrix: m.clone(),
-      color: 0x56606b,
-      metalness: 0.15
-    });
-    // 深色机库屋顶与机库大门暗槽
-    m.makeTranslation(h.x, h.sy + 0.6, h.z);
-    propParts.push({
-      geometry: new BoxGeometry(h.sx * 1.03, 1.2, h.sz * 1.02),
-      matrix: m.clone(),
-      color: 0x3b444e,
-      metalness: 0.25
-    });
-    m.makeTranslation(h.x - Math.sign(h.x) * (h.sx * 0.505), h.sy * 0.36, h.z);
-    propParts.push({
-      geometry: new BoxGeometry(0.4, h.sy * 0.72, h.sz * 0.62),
-      matrix: m.clone(),
-      color: 0x1b2128,
-      metalness: 0.1
-    });
-  }
-
-  // 塔台底座 + 反光玻璃指挥层
-  m.makeTranslation(84, 13, -430);
-  propParts.push({
-    geometry: new BoxGeometry(11, 26, 11),
-    matrix: m.clone(),
-    color: 0x626e7a,
-    metalness: 0.2
-  });
-  m.makeTranslation(84, 28, -430);
-  propParts.push({
-    geometry: new BoxGeometry(15, 5, 15),
-    matrix: m.clone(),
-    color: 0x26445c,
-    metalness: 0.72
-  });
-  m.makeTranslation(84, 31.2, -430);
-  propParts.push({
-    geometry: new BoxGeometry(16.5, 1.4, 16.5),
-    matrix: m.clone(),
-    color: 0x3a434d,
-    metalness: 0.3
-  });
-
-  const mergedPropsGeo = mergeStaticGeometries(propParts, true);
-  // 拷贝 aColorMetal.rgb 到标准 vertexColors(color) 属性供 MeshBasicMaterial 零光照极速绘制
-  const cmAttr = mergedPropsGeo.getAttribute('aColorMetal');
-  const vCols = new Float32Array(cmAttr.count * 3);
-  for (let i = 0; i < cmAttr.count; i++) {
-    vCols[i * 3] = cmAttr.getX(i);
-    vCols[i * 3 + 1] = cmAttr.getY(i);
-    vCols[i * 3 + 2] = cmAttr.getZ(i);
-  }
-  mergedPropsGeo.setAttribute('color', new BufferAttribute(vCols, 3));
-  const propsMesh = new Mesh(
-    mergedPropsGeo,
-    new MeshBasicMaterial({ vertexColors: true, fog: true })
-  );
-  group.add(propsMesh);
-
-  return group;
-}
-
-/**
- * 128x128 向阳立体体积云纹理（冷白亮顶 + 柔和蓝灰暗底，消除单调灰白块感）
- */
-function createCloudPuffTexture(): CanvasTexture | null {
-  const pair = makeCanvas(128, 128);
-  if (!pair) return null;
-  const [canvas, ctx] = pair;
-
-  ctx.clearRect(0, 0, 128, 128);
-  const puffs = [
-    { x: 64, y: 74, r: 40, top: [204, 218, 232], a: 0.36 },
-    { x: 44, y: 68, r: 34, top: [224, 234, 244], a: 0.44 },
-    { x: 86, y: 66, r: 35, top: [226, 236, 246], a: 0.45 },
-    { x: 62, y: 50, r: 36, top: [248, 251, 255], a: 0.58 },
-    { x: 48, y: 54, r: 28, top: [245, 249, 254], a: 0.48 },
-    { x: 78, y: 52, r: 28, top: [250, 252, 255], a: 0.5 }
-  ];
-  for (const p of puffs) {
-    const g = ctx.createRadialGradient(p.x, p.y - p.r * 0.18, 4, p.x, p.y, p.r);
-    g.addColorStop(0, `rgba(${p.top[0]}, ${p.top[1]}, ${p.top[2]}, ${p.a})`);
-    g.addColorStop(0.55, `rgba(210, 224, 238, ${(p.a * 0.48).toFixed(3)})`);
-    g.addColorStop(1, 'rgba(186, 206, 226, 0)');
-    ctx.fillStyle = g;
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  const tex = new CanvasTexture(canvas);
-  tex.colorSpace = SRGBColorSpace;
-  tex.wrapS = ClampToEdgeWrapping;
-  tex.wrapT = ClampToEdgeWrapping;
-  tex.needsUpdate = true;
-  return tex;
-}
-
-/**
- * Early-Z 深度后置片元级瑞利 + Mie 太阳眩光天空穹顶（renderOrder=100 + LessEqualDepth）：
- * - 仅对未被地表/战机遮挡的天空像素执行片元着色，保留 Early-Z 零浪费优势；
- * - 片元级精确计算瑞利天顶梯度、地平线暖冷散射过渡与锐利太阳日盘/Mie 辉光，彻底告别低面数顶点插值条带。
- */
-function createSkyDome(): SkyDomeRig {
-  const uniforms = {
-    uZenithColor: { value: new Color(0x0a2960) },
-    uMidColor: { value: new Color(0x2b6cb8) },
-    uHorizonColor: { value: new Color(0x9bc4e2) },
-    uGroundColor: { value: new Color(0x3a4d4c) },
-    uSunDir: { value: SUN_DIR_WORLD.clone() }
-  };
-
-  const mat = new ShaderMaterial({
-    side: BackSide,
-    depthTest: true,
-    depthWrite: false,
-    depthFunc: LessEqualDepth,
-    fog: false,
-    uniforms,
-    vertexShader: `
-      uniform vec3 uZenithColor;
-      uniform vec3 uMidColor;
-      uniform vec3 uHorizonColor;
-      uniform vec3 uGroundColor;
-      uniform vec3 uSunDir;
-      varying vec3 vSkyBase;
-      varying vec3 vDir;
-      void main() {
-        vec3 d = normalize(position);
-        vDir = d;
-        float h = d.y;
-        vec3 col;
-        if (h >= 0.0) {
-          float lowMix = pow(clamp(h * 2.8, 0.0, 1.0), 0.52);
-          float highMix = pow(clamp((h - 0.10) / 0.90, 0.0, 1.0), 0.72);
-          col = mix(uHorizonColor, uMidColor, lowMix);
-          col = mix(col, uZenithColor, highMix);
-          float sunDot = max(dot(d, uSunDir), 0.0);
-          float s2 = sunDot * sunDot;
-          float horizonBand = 1.0 / (1.0 + h * 10.0);
-          col += vec3(0.22, 0.17, 0.10) * (s2 * s2 * sunDot) * (0.30 + 0.70 * horizonBand);
-        } else {
-          float gMix = pow(clamp(-h * 5.2, 0.0, 1.0), 0.65);
-          col = mix(uHorizonColor, uGroundColor, gMix);
-        }
-        vSkyBase = col;
-        vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        gl_Position = clip.xyww;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 uSunDir;
-      varying vec3 vSkyBase;
-      varying vec3 vDir;
-      ${ACES_TONEMAP_GLSL}
-
-      void main() {
-        vec3 col = vSkyBase;
-        if (vDir.y > -0.02) {
-          float sunDot = max(dot(normalize(vDir), uSunDir), 0.0);
-          float s2 = sunDot * sunDot;
-          float s4 = s2 * s2;
-          float s16 = s4 * s4 * s4 * s4;
-          col += vec3(1.05, 0.94, 0.78) * s16 * 0.36;
-          float sunDisc = smoothstep(0.9982, 0.9994, sunDot);
-          col += vec3(1.3, 1.24, 1.12) * sunDisc * 1.4;
-        }
-        col = acesToneMap(col * 1.05);
-        gl_FragColor = vec4(col, 1.0);
-        #include <colorspace_fragment>
-      }
-    `
-  });
-
-  const mesh = new Mesh(new SphereGeometry(1000, 24, 14), mat);
-  mesh.frustumCulled = false;
-  mesh.renderOrder = 100;
-  return { mesh, uniforms };
-}
-
-function createCloudDeck(): InstancedMesh {
-  const cloudTex = createCloudPuffTexture();
-  const geo = new PlaneGeometry(1, 1);
-  geo.rotateX(-Math.PI / 2);
-  const mat = new MeshBasicMaterial({
-    color: 0xeef4fa,
-    map: cloudTex ?? undefined,
-    transparent: true,
-    opacity: 0.72,
-    alphaTest: 0.05,
-    depthWrite: false,
-    side: DoubleSide,
-    fog: true
-  });
-
-  const mesh = new InstancedMesh(geo, mat, MAX_CLOUD_INSTANCES);
-  const m = new Matrix4();
-  const pos = new Vector3();
-  const quat = new Quaternion();
-  const scl = new Vector3();
-  const up = new Vector3(0, 1, 0);
-
-  let seed = 202607;
-  for (let i = 0; i < MAX_CLOUD_INSTANCES; i++) {
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    const fx = (seed % 1000) / 1000 - 0.5;
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    const fz = (seed % 1000) / 1000 - 0.5;
-    seed = (seed * 1664525 + 1013904223) >>> 0;
-    const fy = (seed % 1000) / 1000;
-    const size = 560 + ((seed >>> 12) % 580);
-    const aspect = 0.66 + ((seed >>> 20) % 52) / 100;
-
-    pos.set(fx * CLOUD_WRAP_M, 1350 + fy * 1250, fz * CLOUD_WRAP_M);
-    quat.setFromAxisAngle(up, ((seed >>> 6) % 360) * (Math.PI / 180));
-    scl.set(size, 1, size * aspect);
-    m.compose(pos, quat, scl);
-    mesh.setMatrixAt(i, m);
-  }
-  mesh.instanceMatrix.needsUpdate = true;
-  mesh.frustumCulled = false;
-  return mesh;
 }
 
 export function createAnchoredTrail(capacity: number, color: number, opacity: number): AnchoredTrail {
@@ -1149,10 +591,11 @@ function createMergedTargetMarker(): Mesh {
 }
 
 /**
- * 极轻量化军工战术 3D 渲染管线（DCS Lite 质感 + 70% Draw Call 瘦身）：
- * - 三机型静态机身 1 DC 合批 + 菲涅尔金属蒙皮/镀膜座舱盖 Shader + 单 DC 程序化马赫钻石尾焰；
- * - 全部验证弹 InstancedMesh 1 DC + 目标 1 DC + 跑道 2 DC + 大气透视融天地表 1 DC；
- * - Early-Z 后置片元瑞利天空 + O(1) 局部上传航迹 + 座舱风挡与大迎角抖振 + 零堆分配热路径。
+ * 完整战术空域 + DCS 级 3D 座舱极轻量渲染管线：
+ * - 双层同心零蠕动 3D 立体山脉/峡谷（2 DC）+ 单 Pass 动态波光海岸海面与解析航母尾迹（1 DC）；
+ * - 完整空军基地（2 DC）+ 近海航母打击群（2 DC）+ 跨湾大桥/山顶雷达站（1 DC）+ 贴地林带（1 DC）；
+ * - 立体交叉体积云海（1 DC）+ 三档实时光照（晴昼 / 黄金黄昏 / 暮色微光）+ 跨音速音爆云锥；
+ * - 三机型 DCS 级 3D 驾驶舱（发光 MFD、光学 HUD 组合器玻璃、风挡拱框、Su-35 IRST、高 G 压椅惯性）。
  */
 export class FlightScene {
   private readonly container: HTMLElement;
@@ -1162,9 +605,10 @@ export class FlightScene {
   private readonly fog: FogExp2;
 
   private readonly skyDome: SkyDomeRig;
-  private readonly terrain: TerrainRig;
-  private readonly runwayGroup: Group;
-  private readonly cloudDeck: InstancedMesh;
+  private readonly worldTerrain: WorldTerrainRig;
+  private readonly ocean: OceanRig;
+  private readonly landmarks: WorldLandmarksRig;
+  private readonly cloudSea: VolumetricCloudRig;
 
   private readonly skinTextureCache = new Map<AirframeKind, CanvasTexture>();
 
@@ -1177,6 +621,9 @@ export class FlightScene {
 
   private readonly fighterTrail: AnchoredTrail;
   private readonly wingtipTrails: readonly [AnchoredTrail, AnchoredTrail];
+
+  private lightingPresetId: LightingPresetId = 'day';
+  private lightingConfig: LightingPresetConfig = LIGHTING_PRESETS.day;
 
   private qualityTier: RenderQualityTier = 'standard';
   private isMobileViewport = false;
@@ -1212,20 +659,13 @@ export class FlightScene {
   private readonly tmpScaleOne = new Vector3(1, 1, 1);
   private readonly tmpScaleZero = new Vector3(0, 0, 0);
   private readonly tmpBuffet = { x: 0, y: 0 };
+  private readonly tmpInertiaTarget = { x: 0, y: 0, z: 0 };
+  private readonly smoothCockpitInertia = { x: 0, y: 0, z: 0 };
   private readonly smoothCamOffset = new Vector3(0, 5.2, 21);
   private readonly benchPixelBuf = new Uint8Array(4);
   private timerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null;
   private pendingGpuQueries: WebGLQuery[] = [];
   private gpuMsEma: number | null = null;
-
-  private readonly lowZenith = new Color(0x0a2960);
-  private readonly highZenith = new Color(0x030c20);
-  private readonly lowMid = new Color(0x2b6cb8);
-  private readonly highMid = new Color(0x0f356b);
-  private readonly lowHorizon = new Color(0x9bc4e2);
-  private readonly highHorizon = new Color(0x4d7fb2);
-  private readonly lowFog = new Color(0x94bede);
-  private readonly highFog = new Color(0x3d6d9e);
 
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
@@ -1302,34 +742,48 @@ export class FlightScene {
     this.antialiasEnabled = Boolean(ctxAttrs?.antialias);
 
     this.scene = new Scene();
-    this.scene.background = new Color(0x2b6cb8);
-    this.fog = new FogExp2(0x94bede, 0.000021);
+    this.scene.background = this.lightingConfig.lowMid.clone();
+    this.fog = new FogExp2(
+      this.lightingConfig.lowFog.getHex(),
+      this.lightingConfig.fogDensityBase
+    );
     this.scene.fog = this.fog;
 
     this.camera = new PerspectiveCamera(
       56,
       (container.clientWidth || 1280) / Math.max(1, container.clientHeight || 720),
-      0.28,
+      0.24,
       58000
     );
 
-    this.skyDome = createSkyDome();
+    this.skyDome = createDynamicSkyDome(this.lightingConfig);
     this.scene.add(this.skyDome.mesh);
 
-    this.terrain = createAtmosphericTerrain(
-      SUN_DIR_WORLD,
-      this.lowHorizon,
+    this.worldTerrain = createWorldTerrainRig(
+      this.lightingConfig,
       this.qualityProfile.terrainGridOpacity,
       this.hardwareAnisotropy
     );
-    this.scene.add(this.terrain.mesh);
+    this.scene.add(this.worldTerrain.nearMesh);
+    this.scene.add(this.worldTerrain.farMesh);
 
-    this.runwayGroup = createRunwayGroup(this.hardwareAnisotropy);
-    this.scene.add(this.runwayGroup);
+    this.ocean = createDynamicOceanRig(this.lightingConfig);
+    this.scene.add(this.ocean.mesh);
 
-    this.cloudDeck = createCloudDeck();
-    this.cloudDeck.count = this.qualityProfile.cloudCount;
-    this.scene.add(this.cloudDeck);
+    this.landmarks = createWorldLandmarksRig(
+      this.lightingConfig,
+      this.hardwareAnisotropy,
+      MAX_FOREST_INSTANCES
+    );
+    this.landmarks.forestMesh.count = Math.min(
+      this.landmarks.maxForestInstances,
+      this.qualityProfile.forestCount
+    );
+    this.scene.add(this.landmarks.root);
+
+    this.cloudSea = createVolumetricCloudSea(this.lightingConfig, MAX_CLOUD_INSTANCES);
+    this.cloudSea.mesh.count = Math.min(MAX_CLOUD_INSTANCES, this.qualityProfile.cloudCount);
+    this.scene.add(this.cloudSea.mesh);
 
     this.fighterTrail = createAnchoredTrail(FIGHTER_TRAIL_POINTS, 0xd8ecff, 0.48);
     this.scene.add(this.fighterTrail.line);
@@ -1387,6 +841,128 @@ export class FlightScene {
     el.addEventListener('wheel', this.onWheelBound, { passive: true });
   }
 
+  public getLightingPreset(): LightingPresetId {
+    return this.lightingPresetId;
+  }
+
+  public setLightingPreset(presetId: LightingPresetId): void {
+    const next = LIGHTING_PRESETS[presetId];
+    if (!next || this.lightingPresetId === presetId) return;
+    this.lightingPresetId = presetId;
+    this.lightingConfig = next;
+    this.applyLightingUniforms(0);
+    this.sceneDirty = true;
+  }
+
+  /**
+   * 将三档动态光照（晴昼 / 黄金黄昏 / 暮色微光）同步到天空、双层地形、动态海面、基地/航母/地标自发光、立体云海、战机与座舱
+   */
+  private applyLightingUniforms(altKm: number): void {
+    const cfg = this.lightingConfig;
+    const skyMix = Math.min(1, Math.max(0, altKm / 12));
+
+    this.skyDome.uniforms.uZenithColor.value.copy(cfg.lowZenith).lerp(cfg.highZenith, skyMix);
+    this.skyDome.uniforms.uMidColor.value.copy(cfg.lowMid).lerp(cfg.highMid, skyMix);
+    this.skyDome.uniforms.uHorizonColor.value.copy(cfg.lowHorizon).lerp(cfg.highHorizon, skyMix);
+    this.skyDome.uniforms.uGroundColor.value.copy(cfg.ambientGround);
+    this.skyDome.uniforms.uSunDir.value.copy(cfg.sunDir);
+    this.skyDome.uniforms.uSunColor.value.copy(cfg.sunColor);
+    this.skyDome.uniforms.uCirrusTint.value.copy(cfg.cirrusTint);
+
+    this.fog.color.copy(cfg.lowFog).lerp(cfg.highFog, skyMix);
+    this.fog.density = cfg.fogDensityBase * (1.0 - skyMix * 0.56);
+    (this.scene.background as Color).copy(this.skyDome.uniforms.uMidColor.value);
+
+    // 同步双层地形
+    for (const u of [this.worldTerrain.nearUniforms, this.worldTerrain.farUniforms]) {
+      u.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);
+      u.uSunDir.value.copy(cfg.sunDir);
+      u.uSunColor.value.copy(cfg.sunColor);
+      u.uAmbientSky.value.copy(cfg.ambientSky);
+      u.uAmbientGround.value.copy(cfg.ambientGround);
+      u.uFogDensity.value = this.fog.density;
+    }
+
+    // 同步动态海面
+    this.ocean.uniforms.uSunDir.value.copy(cfg.sunDir);
+    this.ocean.uniforms.uSunColor.value.copy(cfg.sunColor);
+    this.ocean.uniforms.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);
+    this.ocean.uniforms.uSkyColor.value.copy(this.skyDome.uniforms.uMidColor.value);
+    this.ocean.uniforms.uWaterDeep.value.copy(cfg.waterDeep);
+    this.ocean.uniforms.uWaterShallow.value.copy(cfg.waterShallow);
+    this.ocean.uniforms.uFogDensity.value = this.fog.density;
+
+    // 同步空军基地、航母打击群、桥梁、山顶雷达与针叶林
+    for (const mat of this.landmarks.structureMaterials) {
+      const u = mat.uniforms;
+      (u.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (u.uSunColor!.value as Color).copy(cfg.sunColor);
+      (u.uAmbientSky!.value as Color).copy(cfg.ambientSky);
+      (u.uAmbientGround!.value as Color).copy(cfg.ambientGround);
+      (u.uFogColor!.value as Color).copy(this.fog.color);
+      u.uFogDensity!.value = this.fog.density;
+      u.uEmissiveBoost!.value = cfg.lightEmissiveBoost;
+    }
+    for (const mat of this.landmarks.deckMaterials) {
+      const u = mat.uniforms;
+      (u.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (u.uSunColor!.value as Color).copy(cfg.sunColor);
+      (u.uAmbientSky!.value as Color).copy(cfg.ambientSky);
+      (u.uAmbientGround!.value as Color).copy(cfg.ambientGround);
+      (u.uFogColor!.value as Color).copy(this.fog.color);
+      u.uFogDensity!.value = this.fog.density;
+      u.uEmissiveBoost!.value = cfg.lightEmissiveBoost;
+    }
+
+    // 同步立体体积云海
+    this.cloudSea.uniforms.uSunDir.value.copy(cfg.sunDir);
+    this.cloudSea.uniforms.uCloudTop.value.copy(cfg.cloudTop);
+    this.cloudSea.uniforms.uCloudBottom.value.copy(cfg.cloudBottom);
+    this.cloudSea.uniforms.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);
+    this.cloudSea.uniforms.uFogDensity.value = this.fog.density;
+
+    // 同步战机蒙皮、座舱盖、3D 座舱、航行灯、跨音速云锥与验证弹
+    if (this.fighterRig) {
+      const rig = this.fighterRig;
+      const afUni = rig.airframeMat.uniforms;
+      (afUni.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (afUni.uSunColor!.value as Color).copy(cfg.sunColor);
+      (afUni.uFogColor!.value as Color).copy(this.fog.color);
+      afUni.uFogDensity!.value = this.fog.density;
+      (afUni.uSkyColor!.value as Color)
+        .copy(cfg.ambientSky)
+        .lerp(this.skyDome.uniforms.uHorizonColor.value, 0.28);
+      (afUni.uGroundBounce!.value as Color).copy(cfg.ambientGround);
+
+      (rig.canopyMat.uniforms.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (rig.canopyMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+
+      const cp = rig.cockpitRig;
+      (cp.structureMat.uniforms.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (cp.structureMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+      (cp.structureMat.uniforms.uAmbientSky!.value as Color).copy(cfg.ambientSky);
+      (cp.structureMat.uniforms.uAmbientGround!.value as Color).copy(cfg.ambientGround);
+
+      (cp.panelMat.uniforms.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (cp.panelMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+      (cp.panelMat.uniforms.uAmbientSky!.value as Color).copy(cfg.ambientSky);
+      cp.panelMat.uniforms.uEmissiveBoost!.value = cfg.lightEmissiveBoost;
+
+      (cp.hudGlassMat.uniforms.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (cp.hudGlassMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+
+      rig.navLightsMat.uniforms.uEmissiveBoost!.value = cfg.lightEmissiveBoost;
+      (rig.vaporConeMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+    }
+
+    if (this.missileMat) {
+      (this.missileMat.uniforms.uSunDir!.value as Vector3).copy(cfg.sunDir);
+      (this.missileMat.uniforms.uSunColor!.value as Color).copy(cfg.sunColor);
+      (this.missileMat.uniforms.uFogColor!.value as Color).copy(this.fog.color);
+      this.missileMat.uniforms.uFogDensity!.value = this.fog.density;
+    }
+  }
+
   public getDrsScale(): number {
     return this.drsScale;
   }
@@ -1401,14 +977,13 @@ export class FlightScene {
       drsScale: this.drsScale,
       gpuMs: this.gpuMsEma,
       antialias: this.antialiasEnabled,
-      anisotropy: this.hardwareAnisotropy
+      anisotropy: this.hardwareAnisotropy,
+      lightingPreset: this.lightingPresetId
     };
   }
 
   /**
-   * 绕过屏幕 60Hz VSync 限制的真机无锁压测：
-   * 每帧末尾执行 1x1 gl.readPixels 强制移动 TBDR GPU（Adreno/Mali）真实完成瓦片光栅化，
-   * 杜绝驱动合并丢弃连续 clear 帧导致的虚假高帧率。
+   * 绕过屏幕 60Hz VSync 限制的真机无锁压测
    */
   public runUncappedBenchmark(
     onHudStep?: () => void,
@@ -1462,11 +1037,6 @@ export class FlightScene {
     }
   }
 
-  /**
-   * 清晰度优先自适应 DRS：
-   * - 60 FPS 满帧下严禁主动降分辨率（drsScale 恒为 1.0）；
-   * - 仅当帧间隔连续 3 个检查周期（~2.1s）持续劣于 21ms（即真实帧率持续掉出 48 FPS）才温和介入，下限不低于 0.72。
-   */
   public updateAdaptivePerformance(frameIntervalEmaMs: number, nowMs: number): void {
     if (nowMs - this.lastDrsAdjustMs < 700) return;
     if (frameIntervalEmaMs > 21) {
@@ -1483,11 +1053,19 @@ export class FlightScene {
     this.lastDrsAdjustMs = nowMs;
     this.drsScale = nextScale;
     this.applyEffectivePixelRatio();
-    if (this.drsScale < 0.78) {
-      this.cloudDeck.count = Math.min(4, this.qualityProfile.cloudCount);
-    } else {
-      this.cloudDeck.count = this.qualityProfile.cloudCount;
-    }
+    this.syncInstanceBudgets();
+  }
+
+  private syncInstanceBudgets(): void {
+    const scaleFactor = this.drsScale < 0.78 ? 0.65 : 1.0;
+    this.cloudSea.mesh.count = Math.min(
+      MAX_CLOUD_INSTANCES,
+      Math.max(6, Math.round(this.qualityProfile.cloudCount * scaleFactor))
+    );
+    this.landmarks.forestMesh.count = Math.min(
+      this.landmarks.maxForestInstances,
+      Math.max(50, Math.round(this.qualityProfile.forestCount * scaleFactor))
+    );
   }
 
   private applyEffectivePixelRatio(): void {
@@ -1515,11 +1093,9 @@ export class FlightScene {
   private applyQualityProfile(): void {
     this.qualityProfile = resolveQualityProfile(this.qualityTier, this.isMobileViewport);
     this.applyEffectivePixelRatio();
-    this.cloudDeck.count =
-      this.drsScale < 0.78
-        ? Math.min(4, this.qualityProfile.cloudCount)
-        : this.qualityProfile.cloudCount;
-    this.terrain.uniforms.uGridOpacity.value = this.qualityProfile.terrainGridOpacity;
+    this.syncInstanceBudgets();
+    this.worldTerrain.nearUniforms.uGridOpacity.value = this.qualityProfile.terrainGridOpacity;
+    this.worldTerrain.farUniforms.uGridOpacity.value = 0;
     if (!this.qualityProfile.enableWingtipTrails) {
       resetAnchoredTrail(this.wingtipTrails[0]);
       resetAnchoredTrail(this.wingtipTrails[1]);
@@ -1535,6 +1111,9 @@ export class FlightScene {
   public setCameraMode(mode: CameraMode): void {
     if (this.cameraMode !== mode) {
       this.cameraMode = mode;
+      this.smoothCockpitInertia.x = 0;
+      this.smoothCockpitInertia.y = 0;
+      this.smoothCockpitInertia.z = 0;
       this.sceneDirty = true;
     }
   }
@@ -1585,7 +1164,6 @@ export class FlightScene {
     }
 
     if (this.fighterRig) {
-      // 剥离缓存蒙皮纹理后再释放机体几何与材质，避免误删共享纹理并确保零泄漏
       if (this.fighterRig.airframeMat.uniforms.uMap) {
         this.fighterRig.airframeMat.uniforms.uMap.value = null;
       }
@@ -1599,9 +1177,10 @@ export class FlightScene {
     this.fighterRig = createFighterRig(
       meta.airframeKind,
       cachedSkin,
-      SUN_DIR_WORLD,
+      this.lightingConfig.sunDir,
       this.fog.color,
-      this.fog.density
+      this.fog.density,
+      this.hardwareAnisotropy
     );
     this.scene.add(this.fighterRig.root);
 
@@ -1610,7 +1189,7 @@ export class FlightScene {
       const missileGeo = createMergedMissileGeometry(isMr);
       const missileMat = createMilitaryAirframeMaterial(
         null,
-        SUN_DIR_WORLD,
+        this.lightingConfig.sunDir,
         this.fog.color,
         this.fog.density
       );
@@ -1621,7 +1200,6 @@ export class FlightScene {
       this.missileInstancedMesh = inst;
       this.missileMat = missileMat;
 
-      // 导弹共享单 DC 体积火焰几何（带 aColorMetal 内核属性，仅燃烧时 visible）
       const mLen = isMr ? 3.5 : 2.85;
       const mRad = isMr ? 0.11 : 0.088;
       const flameLen = 3.2;
@@ -1659,16 +1237,21 @@ export class FlightScene {
       }
     }
 
+    this.applyLightingUniforms(0);
     this.smoothCamOffset.set(0, this.chaseDistance * 0.24, this.chaseDistance);
     this.clearTrails();
-    // 预热编译尾焰与座舱框着色器，避免首次开加力或切座舱时触发运行期 Shader 编译尖峰
+
+    // 预热编译尾焰、3D 座舱与音爆云锥着色器，杜绝首次切换时卡顿尖峰
     if (this.renderer && this.fighterRig) {
       const rig = this.fighterRig;
       const prevCockpit = rig.cockpitFrame.visible;
+      const prevVapor = rig.vaporConeMesh.visible;
       rig.cockpitFrame.visible = true;
+      rig.vaporConeMesh.visible = true;
       for (const nz of rig.nozzles) nz.plumeMesh.visible = true;
       this.renderer.compile(this.scene, this.camera);
       rig.cockpitFrame.visible = prevCockpit;
+      rig.vaporConeMesh.visible = prevVapor;
       for (const nz of rig.nozzles) nz.plumeMesh.visible = false;
     }
   }
@@ -1744,43 +1327,43 @@ export class FlightScene {
       originD = frame[base + V_OFF_POS_D]!;
     }
 
+    const simTime = frame[TF_TIME_SEC]!;
     const groundY = originD;
-    const terrOffX = -(((originE % TERRAIN_TILE_M) + TERRAIN_TILE_M) % TERRAIN_TILE_M);
-    const terrOffZ = ((originN % TERRAIN_TILE_M) + TERRAIN_TILE_M) % TERRAIN_TILE_M;
-    this.terrain.mesh.position.set(terrOffX, groundY - 0.12, terrOffZ);
-    this.terrain.uniforms.uTileOrigin.value.set(originE - terrOffX, 0, -originN - terrOffZ);
 
-    this.runwayGroup.position.set(-originE, groundY, originN);
+    // 1. 双层同心零蠕动地形吸附更新（世界偏移按各自网格单元步长取整，根除高速飞行山体蠕动）
+    const nearStep = this.worldTerrain.nearCellM;
+    const nearSnapX = Math.round(originE / nearStep) * nearStep;
+    const nearSnapZ = Math.round(-originN / nearStep) * nearStep;
+    this.worldTerrain.nearMesh.position.set(nearSnapX - originE, groundY, nearSnapZ + originN);
+    this.worldTerrain.nearUniforms.uSnapWorldXZ.value.set(nearSnapX, nearSnapZ);
 
-    const cloudOffX = -(((originE % CLOUD_WRAP_M) + CLOUD_WRAP_M) % CLOUD_WRAP_M) + CLOUD_WRAP_M * 0.5;
-    const cloudOffZ = (((originN % CLOUD_WRAP_M) + CLOUD_WRAP_M) % CLOUD_WRAP_M) - CLOUD_WRAP_M * 0.5;
-    this.cloudDeck.position.set(cloudOffX, groundY, cloudOffZ);
+    const farStep = this.worldTerrain.farCellM;
+    const farSnapX = Math.round(originE / farStep) * farStep;
+    const farSnapZ = Math.round(-originN / farStep) * farStep;
+    this.worldTerrain.farMesh.position.set(farSnapX - originE, groundY, farSnapZ + originN);
+    this.worldTerrain.farUniforms.uSnapWorldXZ.value.set(farSnapX, farSnapZ);
 
-    // 高度感知大气色彩同步（天空穹顶 / 地形大气透视 / 机身雾化三者严格同色）
+    // 2. 单 Pass 动态海面同步（东侧海域严格与盆地分离，含航母/护航舰实时解析尾迹）
+    const oceanSnapZ = Math.round(-originN / OCEAN_SNAP_Z_M) * OCEAN_SNAP_Z_M;
+    this.ocean.mesh.position.set(1260 - originE, groundY + SEA_SURFACE_Y, oceanSnapZ + originN);
+    this.ocean.uniforms.uWorldOffsetXZ.value.set(1260, oceanSnapZ);
+    this.ocean.uniforms.uTime.value = simTime;
+
+    // 3. 宏大世界地标群（空军基地 + 航母打击群 + 跨湾大桥 + 山顶雷达 + 贴地针叶林带）
+    this.landmarks.root.position.set(-originE, groundY, originN);
+
+    // 4. 立体体积云海环绕同步
+    const wrapM = this.cloudSea.wrapSizeM;
+    const cloudOffX = -(((originE % wrapM) + wrapM) % wrapM) + wrapM * 0.5;
+    const cloudOffZ = (((originN % wrapM) + wrapM) % wrapM) - wrapM * 0.5;
+    this.cloudSea.mesh.position.set(cloudOffX, groundY, cloudOffZ);
+
+    // 5. 高度感知 + 三档动态光照全场景同步
     const altKm = Math.max(0, -originD / 1000);
-    const skyMix = Math.min(1, altKm / 12);
-    this.skyDome.uniforms.uZenithColor.value.copy(this.lowZenith).lerp(this.highZenith, skyMix);
-    this.skyDome.uniforms.uMidColor.value.copy(this.lowMid).lerp(this.highMid, skyMix);
-    this.skyDome.uniforms.uHorizonColor.value.copy(this.lowHorizon).lerp(this.highHorizon, skyMix);
-    this.fog.color.copy(this.lowFog).lerp(this.highFog, skyMix);
-    // 显著削减 2000~6000m 中空灰白雾浓度，保留清晰立体的地貌层次与远距空气透视
-    this.fog.density = 0.000021 - skyMix * 0.000013;
-    (this.scene.background as Color).copy(this.skyDome.uniforms.uMidColor.value);
-
-    this.terrain.uniforms.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);
-    this.terrain.uniforms.uFogDensity.value = this.fog.density;
+    this.skyDome.uniforms.uTime.value = simTime;
+    this.applyLightingUniforms(altKm);
 
     const rig = this.fighterRig;
-    const afUni = rig.airframeMat.uniforms;
-    (afUni.uFogColor!.value as Color).copy(this.fog.color);
-    afUni.uFogDensity!.value = this.fog.density;
-    (afUni.uSkyColor!.value as Color).copy(this.skyDome.uniforms.uMidColor.value).lerp(this.skyDome.uniforms.uHorizonColor.value, 0.35);
-
-    if (this.missileMat) {
-      (this.missileMat.uniforms.uFogColor!.value as Color).copy(this.fog.color);
-      this.missileMat.uniforms.uFogDensity!.value = this.fog.density;
-    }
-
     nedDeltaToThree(fN - originN, fE - originE, fD - originD, rig.root.position);
     nedQuatToThree(frame[TF_F_Q0]!, frame[TF_F_Q1]!, frame[TF_F_Q2]!, frame[TF_F_Q3]!, rig.root.quaternion);
 
@@ -1795,7 +1378,7 @@ export class FlightScene {
       rig.rudders[i]!.rotation.y = -dR;
     }
 
-    // 矢量喷口与单 DC 程序化体积加力尾焰
+    // 矢量喷口与单 DC 程序化马赫钻石尾焰
     const nozzleCount = Math.round(frame[TF_F_NOZZLE_COUNT]!);
     const n0 = frame[TF_F_NOZZLE_0]!;
     const n1 = frame[TF_F_NOZZLE_1]!;
@@ -1804,7 +1387,6 @@ export class FlightScene {
     const abMask = Math.round(frame[TF_F_AB_MASK]!);
     const throttle = frame[TF_F_THROTTLE]!;
     const spool = frame[TF_F_SPOOL]!;
-    const simTime = frame[TF_TIME_SEC]!;
     const flicker = 0.96 + 0.04 * Math.sin(simTime * 54);
 
     for (let i = 0; i < rig.nozzles.length; i++) {
@@ -1834,8 +1416,23 @@ export class FlightScene {
       }
     }
 
-    rig.gearGroup.visible = frame[TF_F_GEAR_DEPLOYED]! > 0.5;
+    // 跨音速音爆水汽凝结锥（Mach 0.92~1.06 且 < 6000m）& 航行频闪灯
+    const mach = frame[TF_F_MACH]!;
+    const altM = frame[TF_F_ALT]!;
     const isCockpit = this.cameraMode === 'cockpit';
+    const vaporIntensity = isCockpit ? 0 : computeTransonicVaporIntensity(mach, altM);
+    rig.vaporConeMesh.visible = vaporIntensity > 0.02;
+    if (rig.vaporConeMesh.visible) {
+      rig.vaporConeMat.uniforms.uOpacity!.value = vaporIntensity;
+      rig.vaporConeMat.uniforms.uTime!.value = simTime;
+    }
+
+    // 垂尾防撞灯 1.2Hz 双闪脉冲
+    const strobeCycle = (simTime * 1.25) % 1.0;
+    const strobeOn = strobeCycle < 0.09 || (strobeCycle > 0.16 && strobeCycle < 0.24) ? 1.0 : 0.0;
+    rig.navLightsMat.uniforms.uStrobe!.value = strobeOn;
+
+    rig.gearGroup.visible = frame[TF_F_GEAR_DEPLOYED]! > 0.5;
     rig.cockpitFrame.visible = isCockpit;
     rig.canopyMesh.visible = !isCockpit;
 
@@ -1948,10 +1545,10 @@ export class FlightScene {
       }
     }
 
-    this.updateCamera(frame, rig, activeVehicleIdx);
+    this.updateCamera(frame, rig, activeVehicleIdx, originN, originE, groundY);
     this.skyDome.mesh.position.copy(this.camera.position);
 
-    // 零 GC 3D->2D 目标投影桥接，供 HUD 实时绘制 TD Box 与视场外方向箭
+    // 零 GC 3D->2D 目标投影桥接
     if (outTargetScreen) {
       if (hasPrimaryTarget) {
         this.camera.updateMatrixWorld();
@@ -1998,11 +1595,35 @@ export class FlightScene {
         }
       }
     }
+
     this.renderer.render(this.scene, this.camera);
     return true;
   }
 
-  private updateCamera(frame: Float64Array, rig: FighterRig, activeVehicleIdx: number): void {
+  private clampCameraAboveTerrain(
+    camPos: Vector3,
+    originN: number,
+    originE: number,
+    groundY: number,
+    clearanceM: number
+  ): void {
+    const camWorldX = originE + camPos.x;
+    const camWorldZ = -originN + camPos.z;
+    const terrainH = Math.max(SEA_SURFACE_Y, sampleVisualTerrainHeight(camWorldX, camWorldZ));
+    const minCamY = groundY + terrainH + clearanceM;
+    if (camPos.y < minCamY) {
+      camPos.y = minCamY;
+    }
+  }
+
+  private updateCamera(
+    frame: Float64Array,
+    rig: FighterRig,
+    activeVehicleIdx: number,
+    originN: number,
+    originE: number,
+    groundY: number
+  ): void {
     const fPos = rig.root.position;
     const fQuat = rig.root.quaternion;
 
@@ -2010,14 +1631,30 @@ export class FlightScene {
       const scale = rig.kind === 'su35' ? 1.28 : rig.kind === 'fa18_harv' ? 1.1 : 1.0;
       const alphaDeg = (frame[TF_F_ALPHA]! * 180) / Math.PI;
       const nzG = frame[TF_F_NZ]!;
-      const buffet = computeCockpitBuffetOffset(alphaDeg, nzG, frame[TF_TIME_SEC]!, this.tmpBuffet);
+      const abActive = Math.round(frame[TF_F_AB_MASK]!) > 0;
+      const throttle = frame[TF_F_THROTTLE]!;
+      const rollIn = frame[TF_F_DELTA_A]!;
 
-      this.tmpVecA
-        .set(buffet.x, 0.98 * scale + buffet.y, -2.52 * scale)
-        .applyQuaternion(fQuat)
-        .add(fPos);
+      const buffet = computeCockpitBuffetOffset(alphaDeg, nzG, frame[TF_TIME_SEC]!, this.tmpBuffet);
+      const tgt = computeCockpitInertiaTarget(
+        nzG,
+        rollIn,
+        abActive,
+        throttle,
+        scale,
+        this.tmpInertiaTarget
+      );
+      this.smoothCockpitInertia.x += (tgt.x - this.smoothCockpitInertia.x) * 0.12;
+      this.smoothCockpitInertia.y += (tgt.y - this.smoothCockpitInertia.y) * 0.12;
+      this.smoothCockpitInertia.z += (tgt.z - this.smoothCockpitInertia.z) * 0.12;
+
+      const eyeX = this.smoothCockpitInertia.x + buffet.x;
+      const eyeY = 0.98 * scale + this.smoothCockpitInertia.y + buffet.y;
+      const eyeZ = -2.52 * scale + this.smoothCockpitInertia.z;
+
+      this.tmpVecA.set(eyeX, eyeY, eyeZ).applyQuaternion(fQuat).add(fPos);
       this.tmpVecB
-        .set(buffet.x * 2.2, 0.88 * scale + buffet.y * 2.2, -80)
+        .set(eyeX * 1.4, 0.90 * scale + this.smoothCockpitInertia.y * 0.6 + buffet.y * 2.0, -80)
         .applyQuaternion(fQuat)
         .add(fPos);
       this.tmpCamUp.set(0, 1, 0).applyQuaternion(fQuat);
@@ -2044,6 +1681,7 @@ export class FlightScene {
         fPos.y + dist * Math.sin(this.orbitPitch),
         fPos.z + dist * cosP * Math.cos(this.orbitYaw)
       );
+      this.clampCameraAboveTerrain(this.tmpCamPos, originN, originE, groundY, 2.0);
       this.camera.position.copy(this.tmpCamPos);
       this.camera.up.set(0, 1, 0);
       this.camera.lookAt(fPos);
@@ -2065,10 +1703,7 @@ export class FlightScene {
 
     this.smoothCamOffset.lerp(this.tmpVecB, 0.14);
     this.tmpCamPos.copy(fPos).add(this.smoothCamOffset);
-    const minCamY = this.terrain.mesh.position.y + 1.4;
-    if (this.tmpCamPos.y < minCamY) {
-      this.tmpCamPos.y = minCamY;
-    }
+    this.clampCameraAboveTerrain(this.tmpCamPos, originN, originE, groundY, 2.0);
     this.camera.position.copy(this.tmpCamPos);
     this.camera.up.set(0, 1, 0);
     this.tmpCamTarget.copy(fPos);
@@ -2110,9 +1745,11 @@ export class FlightScene {
     this.targetMarkers = [];
 
     disposeObjectTree(this.skyDome.mesh);
-    disposeObjectTree(this.terrain.mesh);
-    disposeObjectTree(this.runwayGroup);
-    disposeObjectTree(this.cloudDeck);
+    disposeObjectTree(this.worldTerrain.nearMesh);
+    disposeObjectTree(this.worldTerrain.farMesh);
+    disposeObjectTree(this.ocean.mesh);
+    disposeObjectTree(this.landmarks.root);
+    disposeObjectTree(this.cloudSea.mesh);
     disposeObjectTree(this.fighterTrail.line);
     disposeObjectTree(this.wingtipTrails[0].line);
     disposeObjectTree(this.wingtipTrails[1].line);

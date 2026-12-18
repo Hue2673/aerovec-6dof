@@ -16,7 +16,10 @@ import {
 } from './hud/OscilloscopeCanvas.js';
 import {
   FlightScene,
+  LIGHTING_PRESETS,
+  LIGHTING_PRESET_ORDER,
   type CameraMode,
+  type LightingPresetId,
   type RenderQualityTier,
   type SceneRenderInfo
 } from './render/FlightScene.js';
@@ -136,6 +139,7 @@ interface DebugBridge {
     reactRenderCount: number;
     touchControlsVisible: boolean;
     qualityTier: RenderQualityTier;
+    lightingPreset: LightingPresetId;
     perfBadgeVisible: boolean;
     renderInfo: SceneRenderInfo;
     isFullscreen: boolean;
@@ -261,6 +265,7 @@ export const App: React.FC = () => {
   const [hudVisible, setHudVisible] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [qualityTier, setQualityTier] = useState<RenderQualityTier>('standard');
+  const [lightingPreset, setLightingPreset] = useState<LightingPresetId>('day');
   const [perfBadgeVisible, setPerfBadgeVisible] = useState<boolean>(true);
   const [touchControlsVisible, setTouchControlsVisible] = useState<boolean>(detectMobileOrTouch);
   const [touchUserOverridden, setTouchUserOverridden] = useState<boolean>(false);
@@ -329,6 +334,7 @@ export const App: React.FC = () => {
   const oscGroupRef = useRef<OscChannelGroup>(oscGroup);
   const touchVisibleRef = useRef<boolean>(touchControlsVisible);
   const qualityTierRef = useRef<RenderQualityTier>(qualityTier);
+  const lightingPresetRef = useRef<LightingPresetId>(lightingPreset);
   const perfBadgeVisibleRef = useRef<boolean>(perfBadgeVisible);
   const fullscreenRef = useRef<boolean>(isFullscreen);
   const portraitRef = useRef<boolean>(isPortrait);
@@ -353,6 +359,7 @@ export const App: React.FC = () => {
   oscGroupRef.current = oscGroup;
   touchVisibleRef.current = touchControlsVisible;
   qualityTierRef.current = qualityTier;
+  lightingPresetRef.current = lightingPreset;
   perfBadgeVisibleRef.current = perfBadgeVisible;
   fullscreenRef.current = isFullscreen;
   portraitRef.current = isPortrait;
@@ -734,6 +741,7 @@ export const App: React.FC = () => {
           reactRenderCount: renderCountRef.current,
           touchControlsVisible: touchVisibleRef.current,
           qualityTier: qualityTierRef.current,
+          lightingPreset: lightingPresetRef.current,
           perfBadgeVisible: perfBadgeVisibleRef.current,
           renderInfo: scene.getRenderInfo(),
           isFullscreen: fullscreenRef.current,
@@ -843,6 +851,10 @@ export const App: React.FC = () => {
   }, [qualityTier]);
 
   useEffect(() => {
+    sceneRef.current?.setLightingPreset(lightingPreset);
+  }, [lightingPreset]);
+
+  useEffect(() => {
     hudRef.current?.setTouchControlsActive(touchControlsVisible);
   }, [touchControlsVisible]);
 
@@ -926,6 +938,12 @@ export const App: React.FC = () => {
         case '4':
           setCameraMode('missile');
           break;
+        case 'l':
+          setLightingPreset((prev) => {
+            const idx = LIGHTING_PRESET_ORDER.indexOf(prev);
+            return LIGHTING_PRESET_ORDER[(idx + 1) % LIGHTING_PRESET_ORDER.length]!;
+          });
+          break;
         case 'm': {
           const next = audioRef.current.setEnabled(!audioRef.current.isEnabled());
           setAudioEnabled(next);
@@ -974,6 +992,12 @@ export const App: React.FC = () => {
     const idx = CAMERA_MODES.findIndex((c) => c.id === cameraMode);
     const next = CAMERA_MODES[(idx + 1) % CAMERA_MODES.length]!;
     setCameraMode(next.id);
+  };
+
+  const handleCycleLighting = () => {
+    const idx = LIGHTING_PRESET_ORDER.indexOf(lightingPreset);
+    const next = LIGHTING_PRESET_ORDER[(idx + 1) % LIGHTING_PRESET_ORDER.length]!;
+    setLightingPreset(next);
   };
 
   const handleToggleAudio = () => {
@@ -1065,6 +1089,15 @@ export const App: React.FC = () => {
               onClick={handleCycleCamera}
             >
               视角·{currentCamLabel}
+            </button>
+            <button
+              type="button"
+              className={`pill-btn ${lightingPreset !== 'day' ? 'is-active' : ''}`}
+              data-testid="btn-lighting-cycle"
+              title="点击切换三档实时光照：晴昼 / 黄金黄昏 / 暮色微光（快捷键 L）"
+              onClick={handleCycleLighting}
+            >
+              {LIGHTING_PRESETS[lightingPreset].shortLabelZh}
             </button>
           </div>
 
@@ -1564,6 +1597,23 @@ export const App: React.FC = () => {
                   </div>
 
                   <div className="control-card">
+                    <span className="panel-section-title">空域实时光照时段（快捷键 L）</span>
+                    <div className="mode-grid">
+                      {LIGHTING_PRESET_ORDER.map((pid) => (
+                        <button
+                          key={pid}
+                          type="button"
+                          data-testid={`light-${pid}`}
+                          className={`mode-btn ${lightingPreset === pid ? 'is-active' : ''}`}
+                          onClick={() => setLightingPreset(pid)}
+                        >
+                          {LIGHTING_PRESETS[pid].labelZh}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="control-card">
                     <span className="panel-section-title">显示与操控偏好</span>
                     <div className="quick-maneuver-grid">
                       <button
@@ -1657,6 +1707,7 @@ export const App: React.FC = () => {
                       <span>Space · 发射验证弹</span>
                       <span>G · 收放起落架</span>
                       <span>1 - 4 · 切换 4 路视角</span>
+                      <span>L · 切换晴昼/黄昏/暮色</span>
                       <span>M · 开关机载声学</span>
                     </div>
                   </div>

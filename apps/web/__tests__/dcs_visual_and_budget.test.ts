@@ -12,10 +12,28 @@ import {
   Vector3
 } from 'three';
 import {
+  LIGHTING_PRESETS,
+  LIGHTING_PRESET_ORDER,
   computeCockpitBuffetOffset,
+  computeCockpitInertiaTarget,
+  computeTransonicVaporIntensity,
   disposeObjectTree,
-  resolveQualityProfile
+  resolveQualityProfile,
+  sampleVisualTerrainHeight
 } from '../src/render/FlightScene.js';
+import {
+  CARRIER_WORLD_X,
+  CARRIER_WORLD_Z,
+  createDynamicOceanRig,
+  createDynamicSkyDome,
+  createWorldTerrainRig,
+  sampleCanyonCenterX
+} from '../src/render/worldTerrain.js';
+import {
+  createVolumetricCloudSea,
+  createWorldLandmarksRig
+} from '../src/render/worldLandmarks.js';
+import { createDetailedCockpitRig } from '../src/render/cockpitRig.js';
 import {
   ACES_TONEMAP_GLSL,
   createAfterburnerPlumeMaterial,
@@ -274,5 +292,135 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     }
     expect(writeCount).toBe(4);
     expect(latestText).toBe('60 FPS · 无锁 ~256 · 19DC · 2.4+0.9ms');
+  });
+
+  it('8. sampleVisualTerrainHeight enforces exact 0.00m flat airport basin, >900m surrounding mountains, canyon pass & offshore seabed', () => {
+    // 跑道中心线与基地核心建筑坐标必须严格 0.00m（物理接地与零浮空/零埋地红线）
+    const runwayAndBasePoints: readonly [number, number][] = [
+      [0, 0],
+      [0, -1440],
+      [0, -3000],
+      [118, -1440],
+      [152, -520],
+      [224, -200],
+      [-148, -560],
+      [268, -1460]
+    ];
+    for (const [wx, wz] of runwayAndBasePoints) {
+      expect(sampleVisualTerrainHeight(wx, wz)).toBe(0);
+    }
+
+    // 盆地外围存在真实高海拔雪山主脉（> 900m，且主峰 > 1600m）
+    let maxPeakM = 0;
+    for (let wx = -8000; wx <= 2000; wx += 400) {
+      for (let wz = -14000; wz <= 6000; wz += 400) {
+        const h = sampleVisualTerrainHeight(wx, wz);
+        if (h > maxPeakM) maxPeakM = h;
+      }
+    }
+    expect(maxPeakM).toBeGreaterThan(1600);
+    expect(sampleVisualTerrainHeight(-950, -10800)).toBeGreaterThan(1200);
+
+    // 预设低空峡谷走廊：谷底高度远低于两侧陡峭山脊
+    const canyonZ = -8200;
+    const canyonX = sampleCanyonCenterX(canyonZ);
+    const floorH = sampleVisualTerrainHeight(canyonX, canyonZ);
+    const rimLeftH = sampleVisualTerrainHeight(canyonX - 1100, canyonZ);
+    const rimRightH = sampleVisualTerrainHeight(canyonX + 1100, canyonZ);
+    expect(floorH).toBeLessThan(180);
+    expect(rimLeftH).toBeGreaterThan(floorH + 450);
+    expect(rimRightH).toBeGreaterThan(floorH + 450);
+
+    // 近海航母打击群海域严格低于海平面
+    expect(sampleVisualTerrainHeight(CARRIER_WORLD_X, CARRIER_WORLD_Z)).toBeLessThan(-50);
+
+    // 确定性与空间连续性验证
+    const hA = sampleVisualTerrainHeight(-3100, -6400);
+    const hB = sampleVisualTerrainHeight(-3100, -6400);
+    const hNear = sampleVisualTerrainHeight(-3099, -6400);
+    expect(hA).toBe(hB);
+    expect(Math.abs(hNear - hA)).toBeLessThan(5);
+  });
+
+  it('9. World terrain, dynamic ocean, airbase, carrier strike group, landmarks & volumetric clouds stay within draw call budget and dispose cleanly', () => {
+    const preset = LIGHTING_PRESETS.day;
+    const worldRoot = new Group();
+
+    const sky = createDynamicSkyDome(preset);
+    const terrain = createWorldTerrainRig(preset, 0.14, 4);
+    const ocean = createDynamicOceanRig(preset);
+    const landmarks = createWorldLandmarksRig(preset, 4, 260);
+    const clouds = createVolumetricCloudSea(preset, 24);
+
+    worldRoot.add(sky.mesh, terrain.nearMesh, terrain.farMesh, ocean.mesh, landmarks.root, clouds.mesh);
+
+    let worldMeshes = 0;
+    worldRoot.traverse((obj) => {
+      if ((obj as Mesh).isMesh) worldMeshes++;
+    });
+    // 天空(1) + 双层地形(2) + 海面(1) + 基地(2) + 航母打击群(2) + 大桥雷达(1) + 针叶林(1) + 立体云海(1) = 11 DC
+    expect(worldMeshes).toBeLessThanOrEqual(11);
+    expect(landmarks.forestMesh.count).toBeGreaterThan(40);
+    expect(clouds.mesh.count).toBe(24);
+
+    const disposed = disposeObjectTree(worldRoot);
+    expect(disposed.geometries).toBeGreaterThanOrEqual(10);
+    expect(disposed.materials).toBeGreaterThanOrEqual(7);
+  });
+
+  it('10. Detailed 3-airframe 3D cockpit rigs differentiate F-16/HARV/Su-35 (IRST), isolate external/cockpit visibility & bound high-G inertia', () => {
+    const sunDir = LIGHTING_PRESETS.day.sunDir;
+    const kinds: readonly ('f16' | 'fa18_harv' | 'su35')[] = ['f16', 'fa18_harv', 'su35'];
+    for (const kind of kinds) {
+      const cp = createDetailedCockpitRig(kind, sunDir, 4);
+      expect(cp.group.visible).toBe(false);
+      expect(cp.hasIrstBall).toBe(kind === 'su35');
+      let meshCount = 0;
+      cp.group.traverse((o) => {
+        if ((o as Mesh).isMesh) meshCount++;
+      });
+      // 结构合批(1) + 发光MFD面板(1) + 光学HUD组合器玻璃(1) = 3 DC（座舱独享）
+      expect(meshCount).toBe(3);
+      disposeObjectTree(cp.group);
+
+      const fighter = createFighterRig(kind, null, sunDir, LIGHTING_PRESETS.day.lowFog, 0.000018, 4);
+      expect(fighter.cockpitFrame.visible).toBe(false);
+      expect(fighter.canopyMesh.visible).toBe(true);
+      expect(fighter.vaporConeMesh.visible).toBe(false);
+      disposeObjectTree(fighter.root);
+    }
+
+    // 1G 平飞非加力下微惯性为 0（保证 2D HUD 严格居中），9G 满加力满滚转下严格钳位防穿模
+    const out = { x: 1, y: 1, z: 1 };
+    computeCockpitInertiaTarget(1.0, 0, false, 0.45, 1.0, out);
+    expect(out.x).toBeCloseTo(0, 6);
+    expect(out.y).toBeCloseTo(0, 6);
+    expect(out.z).toBeCloseTo(0, 6);
+
+    computeCockpitInertiaTarget(9.0, 1.0, true, 1.0, 1.28, out);
+    expect(out.y).toBeLessThan(0);
+    expect(Math.abs(out.y)).toBeLessThanOrEqual(0.055);
+    expect(out.z).toBeGreaterThan(0);
+    expect(out.z).toBeLessThanOrEqual(0.045);
+    expect(Math.abs(out.x)).toBeLessThanOrEqual(0.03);
+  });
+
+  it('11. Three lighting presets (day/golden_hour/dusk) & transonic Prandtl-Glauert vapor cone behave within physical bounds', () => {
+    expect(LIGHTING_PRESET_ORDER).toEqual(['day', 'golden_hour', 'dusk']);
+    const day = LIGHTING_PRESETS.day;
+    const golden = LIGHTING_PRESETS.golden_hour;
+    const dusk = LIGHTING_PRESETS.dusk;
+
+    // 太阳高度角依次降低，地标/跑道/航母灯光自发光强度依次增强
+    expect(day.sunDir.y).toBeGreaterThan(golden.sunDir.y);
+    expect(golden.sunDir.y).toBeGreaterThan(dusk.sunDir.y);
+    expect(day.lightEmissiveBoost).toBeLessThan(golden.lightEmissiveBoost);
+    expect(golden.lightEmissiveBoost).toBeLessThan(dusk.lightEmissiveBoost);
+
+    // 跨音速音爆云锥仅在 Mach 0.92~1.06 且高度 < 6000m 时显现
+    expect(computeTransonicVaporIntensity(0.72, 2000)).toBe(0);
+    expect(computeTransonicVaporIntensity(1.25, 2000)).toBe(0);
+    expect(computeTransonicVaporIntensity(0.99, 7500)).toBe(0);
+    expect(computeTransonicVaporIntensity(0.99, 1500)).toBeGreaterThan(0.7);
   });
 });

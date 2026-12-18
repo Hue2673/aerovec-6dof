@@ -6,6 +6,7 @@ import {
   CanvasTexture,
   Color,
   CylinderGeometry,
+  DoubleSide,
   ExtrudeGeometry,
   FrontSide,
   Group,
@@ -14,16 +15,18 @@ import {
   Matrix3,
   Matrix4,
   Mesh,
-  MeshBasicMaterial,
   Quaternion,
   RepeatWrapping,
   SRGBColorSpace,
   ShaderMaterial,
   Shape,
+  SphereGeometry,
   Vector3,
-  type ExtrudeGeometryOptions
+  type ExtrudeGeometryOptions,
+  type Object3D
 } from 'three';
 import type { AirframeKind } from '../scenarios/scenarioCatalog.js';
+import { createDetailedCockpitRig, type CockpitRig } from './cockpitRig.js';
 
 /**
  * 轻量算术单 Pass ACES Filmic 色调映射（Narkowicz 2015 拟合曲线）：
@@ -68,7 +71,12 @@ export interface FighterRig {
   readonly airframeMat: ShaderMaterial;
   readonly canopyMat: ShaderMaterial;
   readonly canopyMesh: Mesh;
-  readonly cockpitFrame: Mesh;
+  readonly cockpitFrame: Object3D;
+  readonly cockpitRig: CockpitRig;
+  readonly navLightsMesh: Mesh;
+  readonly navLightsMat: ShaderMaterial;
+  readonly vaporConeMesh: Mesh;
+  readonly vaporConeMat: ShaderMaterial;
   readonly elevators: Group;
   readonly leftAileron: Group;
   readonly rightAileron: Group;
@@ -681,6 +689,7 @@ export function createMilitaryAirframeMaterial(
       uMap: { value: panelTex },
       uHasMap: { value: panelTex ? 1.0 : 0.0 },
       uSunDir: { value: sunDir.clone().normalize() },
+      uSunColor: { value: new Color(0xfff4e0) },
       uSkyColor: { value: new Color(0x74b2eb) },
       uGroundBounce: { value: new Color(0x3a4846) },
       uFogColor: { value: fogColor.clone() },
@@ -714,6 +723,7 @@ export function createMilitaryAirframeMaterial(
       uniform sampler2D uMap;
       uniform float uHasMap;
       uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
       uniform vec3 uSkyColor;
       uniform vec3 uGroundBounce;
       uniform vec3 uFogColor;
@@ -741,7 +751,7 @@ export function createMilitaryAirframeMaterial(
         vec3 ambient = mix(uGroundBounce, uSkyColor, hemiMix) * (0.50 - metal * 0.14);
         float ndl = max(dot(N, L), 0.0);
         float wrap = max(dot(N, L) * 0.45 + 0.55, 0.0);
-        vec3 diffuse = vec3(1.22, 1.15, 1.04) * (ndl * 0.98 + wrap * wrap * 0.10);
+        vec3 diffuse = uSunColor * 1.18 * (ndl * 0.98 + wrap * wrap * 0.10);
 
         // Blinn-Phong 哑光金属高光（乘法链替代 pow，零昂贵 transcendental ALU）
         vec3 H = normalize(L + viewDirW);
@@ -759,7 +769,7 @@ export function createMilitaryAirframeMaterial(
         vec3 rimCol = mix(uSkyColor, vec3(0.95, 0.98, 1.0), 0.55);
         vec3 rim = rimCol * fresnel * mix(0.32, 0.72, metal) * (0.42 + 0.58 * hemiMix);
 
-        vec3 col = baseCol * (ambient + diffuse) + vec3(1.08, 1.03, 0.96) * spec + rim;
+        vec3 col = baseCol * (ambient + diffuse) + uSunColor * 1.08 * spec + rim;
 
         // 与场景一致的轻透大气透视雾
         float fd = uFogDensity * vViewDist;
@@ -784,6 +794,7 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
     depthWrite: true,
     uniforms: {
       uSunDir: { value: sunDir.clone().normalize() },
+      uSunColor: { value: new Color(0xfff4e0) },
       uTint: { value: new Color(isGold ? 0x5c4414 : 0x0e2438) },
       uReflect: { value: new Color(isGold ? 0xffd978 : 0x8cd6ff) }
     },
@@ -799,6 +810,7 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
     `,
     fragmentShader: `
       uniform vec3 uSunDir;
+      uniform vec3 uSunColor;
       uniform vec3 uTint;
       uniform vec3 uReflect;
       varying vec3 vNormalW;
@@ -821,7 +833,7 @@ function createCanopyShaderMaterial(kind: AirframeKind, sunDir: Vector3): Shader
         float skyBand = smoothstep(-0.08, 0.62, R.y);
         float horizonGlow = exp(-abs(R.y) * 7.5);
         vec3 env = mix(uTint * 0.68, uReflect * 1.08, skyBand) + uReflect * horizonGlow * 0.28;
-        vec3 col = mix(uTint * 0.72, env, 0.34 + 0.62 * fresnel) + vec3(1.15, 1.08, 0.96) * spec;
+        vec3 col = mix(uTint * 0.72, env, 0.34 + 0.62 * fresnel) + uSunColor * 1.15 * spec;
         col = acesToneMap(col * 1.05);
         float alpha = clamp(0.56 + 0.36 * fresnel + min(spec * 0.35, 0.32), 0.0, 0.94);
         gl_FragColor = vec4(col, alpha);
@@ -943,53 +955,134 @@ export function createAfterburnerPlumeMaterial(): {
 }
 
 /**
- * 构建座舱视角极简低遮挡风挡框架 + 眩光罩 + HUD 玻璃组合器框（仅座舱视角可见，1 DC）
+ * 单 DC 跨音速音爆水汽凝结锥（Prandtl-Glauert Vapor Cone）：
+ * 马赫 0.92~1.06 且高度 < 6000m 时在机身中后段渐显半透明水汽锥，零额外后处理 Pass。
  */
-function createCockpitFrameMesh(scale: number): Mesh {
-  const parts: StaticGeoPart[] = [];
-  const frameCol = 0x161c24;
-  const hudGlassFrame = 0x263442;
+function createVaporConeMesh(scale: number): { mesh: Mesh; material: ShaderMaterial } {
+  const geo = new CylinderGeometry(0.65 * scale, 4.4 * scale, 5.2 * scale, 20, 4, true);
+  geo.rotateX(-Math.PI / 2);
+  geo.translate(0, 0.1 * scale, 1.35 * scale);
 
-  // 1. 仪表台顶部防眩光罩（位于视野最下方，绝不遮挡 HUD 中央区）
-  parts.push({
-    geometry: new BoxGeometry(1.15 * scale, 0.14 * scale, 0.65 * scale),
-    matrix: makeTransform(0, 0.62 * scale, -3.28 * scale, 0.12, 0, 0),
-    color: frameCol,
-    metalness: 0.1
+  const material = new ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: DoubleSide,
+    uniforms: {
+      uOpacity: { value: 0 },
+      uTime: { value: 0 },
+      uSunColor: { value: new Color(0xfff4e0) }
+    },
+    vertexShader: `
+      varying vec2 vUv;
+      varying vec3 vNormalV;
+      varying vec3 vViewDirV;
+      void main() {
+        vUv = uv;
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        vNormalV = normalize(normalMatrix * normal);
+        vViewDirV = normalize(-mv.xyz);
+        gl_Position = projectionMatrix * mv;
+      }
+    `,
+    fragmentShader: `
+      uniform float uOpacity;
+      uniform float uTime;
+      uniform vec3 uSunColor;
+      varying vec2 vUv;
+      varying vec3 vNormalV;
+      varying vec3 vViewDirV;
+      ${ACES_TONEMAP_GLSL}
+
+      void main() {
+        if (uOpacity < 0.01) discard;
+        float front = smoothstep(0.0, 0.14, vUv.y);
+        float rear = smoothstep(1.0, 0.22, vUv.y);
+        float streak = 0.82 + 0.18 * sin(vUv.x * 37.7 + uTime * 24.0);
+        float rim = smoothstep(0.08, 0.72, abs(dot(normalize(vNormalV), normalize(vViewDirV))));
+        float alpha = front * rear * streak * (0.45 + 0.55 * rim) * uOpacity * 0.52;
+        if (alpha < 0.01) discard;
+        vec3 col = acesToneMap(mix(vec3(0.88, 0.94, 1.0), uSunColor * 1.06, 0.25));
+        gl_FragColor = vec4(col, alpha);
+        #include <colorspace_fragment>
+      }
+    `
   });
 
-  // 2. HUD 衍射玻璃组合器两侧立柱（精准框于俯仰梯外沿，极细无遮挡）
-  for (const side of [-1, 1]) {
-    parts.push({
-      geometry: new BoxGeometry(0.014 * scale, 0.36 * scale, 0.022 * scale),
-      matrix: makeTransform(side * 0.34 * scale, 0.94 * scale, -3.22 * scale, -0.26, 0, side * 0.05),
-      color: hudGlassFrame,
-      metalness: 0.45
-    });
-  }
-  // HUD 顶框细横梁
-  parts.push({
-    geometry: new BoxGeometry(0.68 * scale, 0.012 * scale, 0.02 * scale),
-    matrix: makeTransform(0, 1.12 * scale, -3.17 * scale),
-    color: hudGlassFrame,
-    metalness: 0.45
-  });
+  const mesh = new Mesh(geo, material);
+  mesh.visible = false;
+  mesh.renderOrder = 19;
+  return { mesh, material };
+}
 
-  // 3. 左右风挡斜侧柱（落于视野最外侧边缘，增强速度与滚转空间参考，绝不遮挡刻度尺）
-  for (const side of [-1, 1]) {
-    parts.push({
-      geometry: new BoxGeometry(0.028 * scale, 0.72 * scale, 0.036 * scale),
-      matrix: makeTransform(side * 0.58 * scale, 1.04 * scale, -3.02 * scale, -0.42, 0, side * 0.34),
-      color: frameCol,
-      metalness: 0.2
-    });
-  }
+/**
+ * 单 DC 战机航行灯与垂尾防撞频闪灯（左翼尖红灯 + 右翼尖绿灯 + 垂尾顶防撞频闪灯）
+ */
+function createNavLightsMesh(
+  halfSpan: number,
+  wingTipZ: number,
+  finPositions: readonly { x: number; tiltZ: number; z: number; h: number }[],
+  scale: number,
+  isSu35: boolean
+): { mesh: Mesh; material: ShaderMaterial } {
+  const parts: StaticGeoPart[] = [
+    {
+      geometry: new SphereGeometry(0.11 * scale, 6, 5),
+      matrix: makeTransform(-halfSpan - 0.04 * scale, 0.02 * scale, wingTipZ),
+      color: 0xff2828,
+      metalness: 0.0
+    },
+    {
+      geometry: new SphereGeometry(0.11 * scale, 6, 5),
+      matrix: makeTransform(halfSpan + 0.04 * scale, 0.02 * scale, wingTipZ),
+      color: 0x26ff78,
+      metalness: 0.0
+    }
+  ];
+
+  const baseFinY = (isSu35 ? 0.26 : 0.34) * scale;
+  const primaryFin = finPositions[0]!;
+  parts.push({
+    geometry: new SphereGeometry(0.12 * scale, 6, 5),
+    matrix: makeTransform(
+      primaryFin.x - Math.sin(primaryFin.tiltZ) * (primaryFin.h + 0.14 * scale),
+      baseFinY + Math.cos(primaryFin.tiltZ) * (primaryFin.h + 0.14 * scale),
+      primaryFin.z + 0.45 * scale
+    ),
+    color: 0xffece0,
+    metalness: 1.0
+  });
 
   const geo = mergeStaticGeometries(parts, true);
-  const mat = new MeshBasicMaterial({ color: 0x18202a });
-  const mesh = new Mesh(geo, mat);
-  mesh.visible = false;
-  return mesh;
+  const material = new ShaderMaterial({
+    uniforms: {
+      uEmissiveBoost: { value: 0.35 },
+      uStrobe: { value: 1.0 }
+    },
+    vertexShader: `
+      attribute vec4 aColorMetal;
+      varying vec4 vColorMetal;
+      void main() {
+        vColorMetal = aColorMetal;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uEmissiveBoost;
+      uniform float uStrobe;
+      varying vec4 vColorMetal;
+      ${ACES_TONEMAP_GLSL}
+      void main() {
+        float isStrobe = step(0.5, vColorMetal.a);
+        float pulse = mix(1.0, 0.25 + 1.55 * uStrobe, isStrobe);
+        vec3 col = vColorMetal.rgb * (0.95 + uEmissiveBoost * 1.15) * pulse;
+        col = acesToneMap(col);
+        gl_FragColor = vec4(col, 1.0);
+        #include <colorspace_fragment>
+      }
+    `
+  });
+
+  return { mesh: new Mesh(geo, material), material };
 }
 
 /**
@@ -1005,7 +1098,8 @@ export function createFighterRig(
   panelTex: CanvasTexture | null,
   sunDir: Vector3,
   fogColor: Color,
-  fogDensity: number
+  fogDensity: number,
+  maxAnisotropy = 4
 ): FighterRig {
   const root = new Group();
   const airframeMat = createMilitaryAirframeMaterial(panelTex, sunDir, fogColor, fogDensity);
@@ -1423,9 +1517,23 @@ export function createFighterRig(
   canopyMesh.position.set(0, canopyY + 0.04 * scale, canopyZ);
   root.add(canopyMesh);
 
-  // ==================== 5. 极简座舱风挡框（仅 cockpit 视角可见，外部 0 DC） ====================
-  const cockpitFrame = createCockpitFrameMesh(scale);
+  // ==================== 5. DCS 级三机型 3D 座舱（仅 cockpit 视角可见，外部 0 DC） ====================
+  const cockpitRig = createDetailedCockpitRig(kind, sunDir, maxAnisotropy);
+  const cockpitFrame = cockpitRig.group;
   root.add(cockpitFrame);
+
+  // ==================== 5b. 翼尖航行灯 + 垂尾频闪灯（1 DC）& 跨音速音爆云锥（亚音速 0 DC） ====================
+  const { mesh: navLightsMesh, material: navLightsMat } = createNavLightsMesh(
+    halfSpan,
+    (wingTipLead + wingTipTrail) * 0.5,
+    finPositions,
+    scale,
+    kind === 'su35'
+  );
+  root.add(navLightsMesh);
+
+  const { mesh: vaporConeMesh, material: vaporConeMat } = createVaporConeMesh(scale);
+  root.add(vaporConeMesh);
 
   // ==================== 6. 可动操纵面：同步后掠全动平尾（合并 1 DC）+ 副翼（2 DC）+ 方向舵 ====================
   const tailRootX = kind === 'su35' ? 1.48 * scale : kind === 'fa18_harv' ? 1.15 * scale : 0.72;
@@ -1664,6 +1772,11 @@ export function createFighterRig(
     canopyMat,
     canopyMesh,
     cockpitFrame,
+    cockpitRig,
+    navLightsMesh,
+    navLightsMat,
+    vaporConeMesh,
+    vaporConeMat,
     elevators,
     leftAileron,
     rightAileron,
