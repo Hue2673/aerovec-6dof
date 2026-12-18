@@ -255,7 +255,8 @@ export class HudCanvas {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    const context = canvas.getContext('2d', { desynchronized: true }) ?? canvas.getContext('2d');
+    // 禁止 desynchronized:true：Android Chromium/Edge 硬件叠层下会丢失透明通道并把清屏像素渲染成不透明纯黑，遮挡底层 WebGL 3D 视景
+    const context = canvas.getContext('2d', { alpha: true });
     if (!context) {
       throw new Error('Failed to initialize 2D context for HudCanvas');
     }

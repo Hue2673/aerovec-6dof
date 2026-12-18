@@ -63,8 +63,9 @@ body,
 
 /* ==================== 全屏无界 3D 舞台 ==================== */
 .app-shell {
-  width: 100vw;
-  height: 100vh;
+  width: 100%;
+  height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: var(--dcs-bg-void);
 }
