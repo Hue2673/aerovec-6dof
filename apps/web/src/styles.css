@@ -205,23 +205,49 @@ body,
   text-overflow: ellipsis;
 }
 
-/* ==================== 2Hz 纯 DOM ref 真机性能监测角标（默认关闭） ==================== */
-.perf-badge {
+/* ==================== 2Hz 纯 DOM ref 真机性能监测角标（含无锁帧率估测与一键实测） ==================== */
+.perf-badge-bar {
   position: absolute;
   top: max(40px, calc(env(safe-area-inset-top) + 34px));
   left: max(10px, env(safe-area-inset-left));
   z-index: 21;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  pointer-events: none;
+  contain: layout style paint;
+}
+
+.perf-badge {
   padding: 2px 7px;
   border-radius: var(--radius-xs);
-  background: rgba(6, 12, 18, 0.72);
-  border: 1px solid rgba(76, 201, 232, 0.42);
+  background: rgba(6, 12, 18, 0.76);
+  border: 1px solid rgba(76, 201, 232, 0.44);
   color: #bceeff;
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.02em;
-  pointer-events: none;
   white-space: nowrap;
-  contain: layout style paint;
+}
+
+.perf-bench-btn {
+  pointer-events: auto;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: var(--radius-xs);
+  border: 1px solid rgba(57, 255, 136, 0.55);
+  background: rgba(10, 38, 24, 0.84);
+  color: #dcffe9;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.perf-bench-btn:hover {
+  background: rgba(16, 58, 36, 0.94);
+  border-color: var(--dcs-hud);
 }
 
 /* ==================== 底部极简刚需操作条（居中克制 4 键） ==================== */

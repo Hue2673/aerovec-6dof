@@ -389,6 +389,10 @@ export class HudCanvas {
     }
   }
 
+  public markDirty(): void {
+    this.dirty = true;
+  }
+
   public setVisible(visible: boolean): void {
     if (this.visible === visible) return;
     this.visible = visible;

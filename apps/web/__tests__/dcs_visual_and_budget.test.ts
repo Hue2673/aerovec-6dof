@@ -29,6 +29,7 @@ import {
   HudCanvas
 } from '../src/hud/HudCanvas.js';
 import {
+  estimateUncappedFps,
   formatPerfBadgeText,
   syncPerfBadgeDom
 } from '../src/App.js';
@@ -216,8 +217,17 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     expect(Math.hypot(out.x, out.y)).toBeLessThan(0.03);
   });
 
-  it('7. Performance badge updates at 2Hz directly via DOM ref with zero React re-renders', () => {
-    expect(formatPerfBadgeText(59.6, 18, 1.24, 0.78)).toBe('60 FPS · 18 DC · 3D 1.2ms · HUD 0.8ms');
+  it('7. Performance badge updates at 2Hz directly via DOM ref with zero React re-renders and honest uncapped FPS estimation', () => {
+    // 60Hz VSync 满帧时按主线程单帧耗时推算无锁理论帧率；低于 55 FPS 时不虚报，直接返回实测帧率
+    expect(estimateUncappedFps(59.6, 1.24, 0.78)).toBe(495);
+    expect(estimateUncappedFps(10.2, 4.3, 2.8)).toBe(10);
+
+    expect(formatPerfBadgeText(59.6, 18, 1.24, 0.78)).toBe(
+      '60 FPS · 无锁估 ~495 · 18 DC · 3D 1.2ms · HUD 0.8ms'
+    );
+    expect(formatPerfBadgeText(60, 18, 1.24, 0.78, 214.4)).toBe(
+      '60 FPS · 无锁实测 214 · 18 DC · 3D 1.2ms · HUD 0.8ms'
+    );
 
     let writeCount = 0;
     let latestText: string | null = null;
@@ -238,6 +248,6 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
       lastUpdate = syncPerfBadgeDom(domRef, lastUpdate, nowMs, 60, 19, 1.4, 0.9, 500);
     }
     expect(writeCount).toBe(4);
-    expect(latestText).toBe('60 FPS · 19 DC · 3D 1.4ms · HUD 0.9ms');
+    expect(latestText).toBe('60 FPS · 无锁估 ~435 · 19 DC · 3D 1.4ms · HUD 0.9ms');
   });
 });

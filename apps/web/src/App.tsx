@@ -146,16 +146,39 @@ interface DebugBridge {
 }
 
 /**
+ * 估算无 VSync 帧率上限时的理论最高帧率：
+ * - 当实测帧率触及 60Hz 屏幕上限（>=55 FPS）时，按主线程单帧 3D+HUD 耗时推算无锁理论上限；
+ * - 当实测帧率低于 55 FPS 时，说明设备尚未受限于 60Hz 刷新率，直接返回实测帧率避免虚高。
+ */
+export function estimateUncappedFps(fps: number, sceneMs: number, hudMs: number): number {
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 0;
+  if (safeFps < 55) {
+    return Math.round(safeFps);
+  }
+  const workMs = Math.max(
+    0.5,
+    (Number.isFinite(sceneMs) ? sceneMs : 0) + (Number.isFinite(hudMs) ? hudMs : 0)
+  );
+  const cpuCeiling = Math.min(999, Math.round(1000 / workMs));
+  return Math.max(Math.round(safeFps), cpuCeiling);
+}
+
+/**
  * 2Hz 纯 DOM ref 性能监测角标格式化器（供真机直测，绝不触发 React 重渲染）
  */
 export function formatPerfBadgeText(
   fps: number,
   drawCalls: number,
   sceneMs: number,
-  hudMs: number
+  hudMs: number,
+  benchUncappedFps?: number | null
 ): string {
   const safeFps = Number.isFinite(fps) ? Math.round(fps) : 0;
-  return `${safeFps} FPS · ${drawCalls} DC · 3D ${sceneMs.toFixed(1)}ms · HUD ${hudMs.toFixed(1)}ms`;
+  const uncappedStr =
+    benchUncappedFps != null && Number.isFinite(benchUncappedFps) && benchUncappedFps > 0
+      ? `无锁实测 ${Math.round(benchUncappedFps)}`
+      : `无锁估 ~${estimateUncappedFps(safeFps, sceneMs, hudMs)}`;
+  return `${safeFps} FPS · ${uncappedStr} · ${drawCalls} DC · 3D ${sceneMs.toFixed(1)}ms · HUD ${hudMs.toFixed(1)}ms`;
 }
 
 /**
@@ -169,10 +192,11 @@ export function syncPerfBadgeDom(
   drawCalls: number,
   sceneMs: number,
   hudMs: number,
-  intervalMs = 500
+  intervalMs = 500,
+  benchUncappedFps?: number | null
 ): number {
   if (!el || nowMs - lastUpdateMs < intervalMs) return lastUpdateMs;
-  el.textContent = formatPerfBadgeText(fps, drawCalls, sceneMs, hudMs);
+  el.textContent = formatPerfBadgeText(fps, drawCalls, sceneMs, hudMs, benchUncappedFps);
   return nowMs;
 }
 
@@ -211,7 +235,7 @@ export const App: React.FC = () => {
   const [hudVisible, setHudVisible] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [qualityTier, setQualityTier] = useState<RenderQualityTier>('standard');
-  const [perfBadgeVisible, setPerfBadgeVisible] = useState<boolean>(false);
+  const [perfBadgeVisible, setPerfBadgeVisible] = useState<boolean>(true);
   const [touchControlsVisible, setTouchControlsVisible] = useState<boolean>(detectMobileOrTouch);
   const [touchUserOverridden, setTouchUserOverridden] = useState<boolean>(false);
   const [portraitDismissed, setPortraitDismissed] = useState<boolean>(false);
@@ -253,7 +277,8 @@ export const App: React.FC = () => {
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const oscCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const debriefCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const perfBadgeRef = useRef<HTMLDivElement | null>(null);
+  const perfBadgeRef = useRef<HTMLSpanElement | null>(null);
+  const benchUncappedFpsRef = useRef<number | null>(null);
 
   const clientRef = useRef<SimClient | null>(null);
   const sceneRef = useRef<FlightScene | null>(null);
@@ -574,7 +599,8 @@ export const App: React.FC = () => {
             rInfo.calls,
             sceneMsEma,
             hudMsEma,
-            500
+            500,
+            benchUncappedFpsRef.current
           );
         }
 
@@ -927,6 +953,40 @@ export const App: React.FC = () => {
     setDrawerOpen(true);
   };
 
+  const handleRunUncappedBench = useCallback(() => {
+    const sc = sceneRef.current;
+    const hud = hudRef.current;
+    const client = clientRef.current;
+    if (!sc) return;
+    if (perfBadgeRef.current) {
+      perfBadgeRef.current.textContent = '正在绕过 60Hz VSync 实测硬件极限帧率…';
+    }
+    const frame = client?.getLatestFrame() ?? null;
+    const metaCur = metaRef.current;
+    const tact = missionDirectorRef.current.state;
+    setTimeout(() => {
+      const res = sc.runUncappedBenchmark(() => {
+        if (hud && frame) {
+          hud.markDirty();
+          hud.render(frame, metaCur, tact, performance.now());
+        }
+      });
+      if (res.fps > 0) {
+        benchUncappedFpsRef.current = res.fps;
+        if (perfBadgeRef.current) {
+          const rInfo = sc.getRenderInfo();
+          perfBadgeRef.current.textContent = formatPerfBadgeText(
+            Math.min(60, res.fps),
+            rInfo.calls,
+            res.msPerFrame,
+            0,
+            res.fps
+          );
+        }
+      }
+    }, 16);
+  }, []);
+
   const totalVehicles = meta?.vehicleIds.length ?? 0;
   const remainingVehicles = Math.max(0, totalVehicles - releasedIds.length);
   const brakeOn = gearCtrl.leftBrakeCmd > 0.1 || gearCtrl.rightBrakeCmd > 0.1;
@@ -1014,15 +1074,26 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {/* 默认关闭的 2Hz 纯 DOM ref 性能监测角标（零 React 重渲染） */}
+        {/* 2Hz 纯 DOM ref 性能监测角标（含 60Hz 实测帧率 + 无锁最高帧率估算与一键实测，零 React 重渲染） */}
         {perfBadgeVisible && (
-          <div
-            className="perf-badge mono-num"
-            data-testid="perf-badge"
-            ref={perfBadgeRef}
-            aria-live="off"
-          >
-            -- FPS · -- DC · 3D --ms · HUD --ms
+          <div className="perf-badge-bar mono-num">
+            <span
+              className="perf-badge"
+              data-testid="perf-badge"
+              ref={perfBadgeRef}
+              aria-live="off"
+            >
+              -- FPS · 无锁估 -- · -- DC · 3D --ms · HUD --ms
+            </span>
+            <button
+              type="button"
+              className="perf-bench-btn"
+              data-testid="btn-bench-uncapped"
+              title="绕过 60Hz VSync 同步实测 0.45s 真实 CPU+GPU 无锁极限帧率"
+              onClick={handleRunUncappedBench}
+            >
+              测无锁
+            </button>
           </div>
         )}
 

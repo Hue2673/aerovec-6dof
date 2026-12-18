@@ -1303,6 +1303,44 @@ export class FlightScene {
     };
   }
 
+  /**
+   * 绕过屏幕 60Hz VSync 限制的短时真机无锁压测（WebGL2 + HUD 同步 gl.finish 测真实硬件极限帧率）
+   */
+  public runUncappedBenchmark(
+    onHudStep?: () => void,
+    durationMs = 450,
+    maxFrames = 120
+  ): { fps: number; frames: number; msPerFrame: number } {
+    if (!this.renderer) {
+      return { fps: 0, frames: 0, msPerFrame: 0 };
+    }
+    const gl = this.renderer.getContext();
+    this.renderer.render(this.scene, this.camera);
+    if (onHudStep) onHudStep();
+    gl.finish();
+
+    const t0 = performance.now();
+    let frames = 0;
+    while (frames < maxFrames) {
+      this.renderer.render(this.scene, this.camera);
+      if (onHudStep) onHudStep();
+      frames++;
+      if (frames % 8 === 0) {
+        gl.finish();
+      }
+      if (performance.now() - t0 >= durationMs) {
+        break;
+      }
+    }
+    gl.finish();
+    const elapsed = Math.max(0.1, performance.now() - t0);
+    return {
+      fps: (frames * 1000) / elapsed,
+      frames,
+      msPerFrame: elapsed / Math.max(1, frames)
+    };
+  }
+
   /** 根据主线程实测帧间隔 EMA 自动调节 DRS 像素倍率与低开销云层预算 */
   public updateAdaptivePerformance(frameIntervalEmaMs: number, nowMs: number): void {
     if (nowMs - this.lastDrsAdjustMs < 550) return;
