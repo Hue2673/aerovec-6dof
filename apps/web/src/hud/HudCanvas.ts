@@ -498,7 +498,8 @@ export class HudCanvas {
     ctx.lineWidth = 1.1;
     ctx.stroke();
 
-    // 滚动刻度数字（避开中央读数框 16px 区间，零重叠）
+    // 滚动刻度数字（避开中央读数框及右侧 AGL/VSI/GEAR 信息区，零重叠）
+    const infoZoneBot = L.cy + 22 + L.lh * 3;
     this.setFont(L.fontTiny);
     ctx.fillStyle = HUD_GREEN_SOFT;
     ctx.textBaseline = 'middle';
@@ -514,7 +515,7 @@ export class HudCanvas {
     for (let a = minAltTick; a <= maxAltTick; a += 100) {
       if (a % 500 !== 0) continue;
       const y = L.cy - (a - altM) * altPxPerUnit;
-      if (y < tapeTop + 5 || y > tapeBot - 5 || Math.abs(y - L.cy) < 18) continue;
+      if (y < tapeTop + 5 || y > tapeBot - 5 || (y > L.cy - 18 && y < infoZoneBot)) continue;
       const lbl = ALT_TAPE_LABELS[a / 500];
       if (lbl) ctx.fillText(lbl, rBarX + 9, y);
     }
