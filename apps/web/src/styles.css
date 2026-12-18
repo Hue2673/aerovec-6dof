@@ -205,6 +205,25 @@ body,
   text-overflow: ellipsis;
 }
 
+/* ==================== 2Hz 纯 DOM ref 真机性能监测角标（默认关闭） ==================== */
+.perf-badge {
+  position: absolute;
+  top: max(40px, calc(env(safe-area-inset-top) + 34px));
+  left: max(10px, env(safe-area-inset-left));
+  z-index: 21;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: rgba(6, 12, 18, 0.72);
+  border: 1px solid rgba(76, 201, 232, 0.42);
+  color: #bceeff;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  white-space: nowrap;
+  contain: layout style paint;
+}
+
 /* ==================== 底部极简刚需操作条（居中克制 4 键） ==================== */
 .pilot-action-bar {
   position: absolute;

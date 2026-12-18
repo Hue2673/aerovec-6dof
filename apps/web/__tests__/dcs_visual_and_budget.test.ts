@@ -1,19 +1,37 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  AdditiveBlending,
   BoxGeometry,
+  Color,
   DataTexture,
   Group,
   InstancedMesh,
   Mesh,
-  MeshStandardMaterial
+  MeshStandardMaterial,
+  ShaderMaterial,
+  Vector3
 } from 'three';
 import {
+  computeCockpitBuffetOffset,
   disposeObjectTree,
   resolveQualityProfile
 } from '../src/render/FlightScene.js';
 import {
-  getFidelityBadgeStyle
+  createAfterburnerPlumeMaterial,
+  createFighterRig,
+  createMergedMissileGeometry,
+  mergeStaticGeometries
+} from '../src/render/airframeBuilder.js';
+import {
+  computeGlocVignetteAlpha,
+  getFidelityBadgeStyle,
+  HUD_CONTEXT_ATTRIBUTES,
+  HudCanvas
 } from '../src/hud/HudCanvas.js';
+import {
+  formatPerfBadgeText,
+  syncPerfBadgeDom
+} from '../src/App.js';
 
 describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Tokens', () => {
   it('1. resolveQualityProfile enforces low-end mobile pixelRatio, cloud instance count, and eco wingtip trail budget', () => {
@@ -73,5 +91,153 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     expect(ill.labelEn).toBe('ILLUSTRATIVE');
     expect(open.labelEn).toBe('PARAMETRIC');
     expect(new Set([wt.border, syn.border, ill.border, open.border]).size).toBe(4);
+  });
+
+  it('4. Static airframe batching caps per-aircraft draw calls across F-16, HARV & Su-35 and merges missiles to 1 geometry', () => {
+    const sunDir = new Vector3(0.58, 0.56, 0.59).normalize();
+    const fogCol = new Color(0xb6cad9);
+    const caps: readonly { kind: 'f16' | 'fa18_harv' | 'su35'; maxVisibleMeshes: number; nozzles: number }[] = [
+      { kind: 'f16', maxVisibleMeshes: 9, nozzles: 1 },
+      { kind: 'fa18_harv', maxVisibleMeshes: 12, nozzles: 2 },
+      { kind: 'su35', maxVisibleMeshes: 12, nozzles: 2 }
+    ];
+
+    for (const cfg of caps) {
+      const rig = createFighterRig(cfg.kind, null, sunDir, fogCol, 0.000045);
+      expect(rig.staticMeshCount).toBe(1);
+      expect(rig.nozzles.length).toBe(cfg.nozzles);
+      expect(rig.cockpitFrame.visible).toBe(false);
+
+      // 模拟飞行态（起落架收起，加力点火）：统计全部可见 Mesh 数量（即单机 Draw Call 上限）
+      rig.gearGroup.visible = false;
+      for (const nz of rig.nozzles) {
+        nz.plumeMesh.visible = true;
+      }
+      let visibleMeshes = 0;
+      rig.root.traverse((obj) => {
+        if ((obj as Mesh).isMesh) {
+          let cur: typeof obj | null = obj;
+          let vis = true;
+          while (cur) {
+            if (!cur.visible) {
+              vis = false;
+              break;
+            }
+            cur = cur.parent;
+          }
+          if (vis) visibleMeshes++;
+        }
+      });
+      expect(visibleMeshes).toBeLessThanOrEqual(cfg.maxVisibleMeshes);
+      disposeObjectTree(rig.root);
+    }
+
+    // 验证合并几何器与单几何验证弹（InstancedMesh 1 DC）
+    const boxA = new BoxGeometry(1, 1, 1);
+    const boxB = new BoxGeometry(2, 1, 1);
+    const spyA = vi.spyOn(boxA, 'dispose');
+    const spyB = vi.spyOn(boxB, 'dispose');
+    const merged = mergeStaticGeometries([
+      { geometry: boxA, color: 0x7b8996, metalness: 0.2 },
+      { geometry: boxB, color: 0x3d4652, metalness: 0.7 }
+    ]);
+    expect(spyA).toHaveBeenCalledTimes(1);
+    expect(spyB).toHaveBeenCalledTimes(1);
+    expect(merged.getAttribute('position').count).toBeGreaterThan(0);
+    expect(merged.getAttribute('normal').count).toBe(merged.getAttribute('position').count);
+    expect(merged.getAttribute('aColorMetal').itemSize).toBe(4);
+    merged.dispose();
+
+    const missileGeo = createMergedMissileGeometry(false);
+    expect(missileGeo.getAttribute('position').count).toBeGreaterThan(0);
+    expect(missileGeo.getAttribute('aColorMetal').itemSize).toBe(4);
+    missileGeo.dispose();
+  });
+
+  it('5. Single-draw-call volumetric afterburner shader uses AdditiveBlending, zero depthWrite, and procedural Mach diamond uniforms', () => {
+    const { material, uniforms } = createAfterburnerPlumeMaterial();
+    expect(material).toBeInstanceOf(ShaderMaterial);
+    expect(material.transparent).toBe(true);
+    expect(material.depthWrite).toBe(false);
+    expect(material.blending).toBe(AdditiveBlending);
+    expect(uniforms.uTime.value).toBe(0);
+    expect(uniforms.uIntensity.value).toBe(0);
+    expect(uniforms.uAfterburner.value).toBe(0);
+    expect(material.fragmentShader).toContain('machDiamond');
+    expect(material.fragmentShader).toContain('uAfterburner');
+    material.dispose();
+  });
+
+  it('6. HudCanvas enforces alpha:true without desynchronized:true and computes bounded G-LOC vignette & cockpit buffet', () => {
+    expect(HUD_CONTEXT_ATTRIBUTES.alpha).toBe(true);
+    expect('desynchronized' in HUD_CONTEXT_ATTRIBUTES).toBe(false);
+
+    // 拦截 canvas.getContext 调用，硬性验证绝不会传入 desynchronized: true
+    const mockCtx = {
+      setTransform: vi.fn(),
+      clearRect: vi.fn()
+    } as unknown as CanvasRenderingContext2D;
+    const getContextSpy = vi.fn().mockReturnValue(mockCtx);
+    const mockCanvas = {
+      clientWidth: 844,
+      clientHeight: 390,
+      width: 0,
+      height: 0,
+      getContext: getContextSpy
+    } as unknown as HTMLCanvasElement;
+
+    const origWin = (globalThis as { window?: unknown }).window;
+    (globalThis as { window?: unknown }).window = { devicePixelRatio: 2 };
+    try {
+      const hud = new HudCanvas(mockCanvas);
+      expect(getContextSpy).toHaveBeenCalledTimes(1);
+      const [ctxType, ctxOpts] = getContextSpy.mock.calls[0]!;
+      expect(ctxType).toBe('2d');
+      expect(ctxOpts).toEqual({ alpha: true });
+      expect((ctxOpts as Record<string, unknown>).desynchronized).toBeUndefined();
+      hud.setVisible(false);
+    } finally {
+      if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+      else (globalThis as { window?: unknown }).window = origWin;
+    }
+
+    // 高过载（>5.5G）压暗与大迎角（>18°）座舱抖振边界验证
+    expect(computeGlocVignetteAlpha(1.0)).toBe(0);
+    expect(computeGlocVignetteAlpha(5.5)).toBe(0);
+    expect(computeGlocVignetteAlpha(7.5)).toBeGreaterThan(0.15);
+    expect(computeGlocVignetteAlpha(12.0)).toBeLessThanOrEqual(0.56);
+
+    const out = { x: 1, y: 1 };
+    computeCockpitBuffetOffset(12, 2.0, 1.5, out);
+    expect(out.x).toBe(0);
+    expect(out.y).toBe(0);
+    computeCockpitBuffetOffset(32, 6.8, 1.5, out);
+    expect(Math.hypot(out.x, out.y)).toBeGreaterThan(0);
+    expect(Math.hypot(out.x, out.y)).toBeLessThan(0.03);
+  });
+
+  it('7. Performance badge updates at 2Hz directly via DOM ref with zero React re-renders', () => {
+    expect(formatPerfBadgeText(59.6, 18, 1.24, 0.78)).toBe('60 FPS · 18 DC · 3D 1.2ms · HUD 0.8ms');
+
+    let writeCount = 0;
+    let latestText: string | null = null;
+    const domRef = {
+      get textContent() {
+        return latestText;
+      },
+      set textContent(v: string | null) {
+        writeCount++;
+        latestText = v;
+      }
+    };
+
+    // 模拟 60Hz 主循环连续跑 2.05 秒（步长 16.67ms，共 123 帧），2Hz (500ms) 门控应仅触发 4 次直接 DOM 写入
+    let lastUpdate = 0;
+    for (let i = 1; i <= 123; i++) {
+      const nowMs = i * (1000 / 60);
+      lastUpdate = syncPerfBadgeDom(domRef, lastUpdate, nowMs, 60, 19, 1.4, 0.9, 500);
+    }
+    expect(writeCount).toBe(4);
+    expect(latestText).toBe('60 FPS · 19 DC · 3D 1.4ms · HUD 0.9ms');
   });
 });

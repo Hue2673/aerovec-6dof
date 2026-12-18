@@ -54,6 +54,15 @@ const RAD2DEG = 180 / Math.PI;
 const NEG_PITCH_DASH: readonly number[] = [5, 4];
 const SOLID_DASH: readonly number[] = [];
 
+/**
+ * 强约束 2D HUD 上下文参数：
+ * 严禁加入 desynchronized: true，否则 Android Chromium/Edge 硬件叠层丢失 Alpha 通道，
+ * 将清屏像素渲染为纯黑遮死底层 3D 视景。
+ */
+export const HUD_CONTEXT_ATTRIBUTES: Readonly<CanvasRenderingContext2DSettings> = Object.freeze({
+  alpha: true
+});
+
 // 预分配常量标签查找表（彻底消除热循环临时字符串分配）
 const PITCH_LABELS: readonly string[] = Array.from({ length: 91 }, (_, i) => String(i));
 const HDG_CARDINALS: readonly string[] = Array.from({ length: 36 }, (_, i) =>
@@ -62,12 +71,20 @@ const HDG_CARDINALS: readonly string[] = Array.from({ length: 36 }, (_, i) =>
 const HDG_3DIGIT: readonly string[] = Array.from({ length: 360 }, (_, i) =>
   String(i).padStart(3, '0')
 );
+// 空速动态滚动标尺标签：0 ~ 1500 m/s，步长 50 m/s
+const SPD_TAPE_LABELS: readonly string[] = Array.from({ length: 31 }, (_, i) => String(i * 50));
+// 高度动态滚动标尺标签：0 ~ 30000 m，步长 500 m（以 km 简化显示，如 0.5 / 1.0 / 3.0）
+const ALT_TAPE_LABELS: readonly string[] = Array.from({ length: 61 }, (_, i) => {
+  const m = i * 500;
+  return m < 1000 ? String(m) : `${(m / 1000).toFixed(1)}k`;
+});
 
-const HUD_GREEN = '#32ff80';
-const HUD_GREEN_SOFT = 'rgba(50, 255, 128, 0.56)';
-const HUD_OUTLINE = 'rgba(3, 14, 8, 0.62)';
-const HUD_BACKDROP = 'rgba(5, 11, 15, 0.42)';
-const HUD_PANEL_BG = 'rgba(6, 12, 16, 0.68)';
+const HUD_GREEN = '#36ff88';
+const HUD_GREEN_SOFT = 'rgba(54, 255, 136, 0.56)';
+const HUD_GREEN_TICK = 'rgba(54, 255, 136, 0.78)';
+const HUD_OUTLINE = 'rgba(2, 12, 7, 0.68)';
+const HUD_BACKDROP = 'rgba(4, 10, 14, 0.40)';
+const HUD_PANEL_BG = 'rgba(5, 11, 16, 0.72)';
 const HUD_AMBER = '#f5a623';
 const HUD_RED = '#ff5252';
 const HUD_CYAN = '#4cd3f2';
@@ -147,6 +164,15 @@ export function computeHudAdaptivePolicy(frameIntervalEmaMs: number): HudAdaptiv
   return { minIntervalMs: 115, pixelScale: 0.65 };
 }
 
+/**
+ * 高过载（|Nz| > 5.5G）屏幕边缘压暗系数纯计算（0 = 无压暗，最高 0.56；常温 1G 零开销）
+ */
+export function computeGlocVignetteAlpha(nzG: number): number {
+  const excess = Math.abs(nzG) - 5.5;
+  if (!Number.isFinite(excess) || excess <= 0) return 0;
+  return Math.min(0.56, (excess / 3.8) * 0.56);
+}
+
 export interface TvcIndicatorState {
   readonly dotX: number;
   readonly dotY: number;
@@ -200,7 +226,7 @@ export function computeFpmScreenOffset(
 
 function strokeOutlined(ctx: CanvasRenderingContext2D, color: string, lineWidth: number): void {
   ctx.strokeStyle = HUD_OUTLINE;
-  ctx.lineWidth = lineWidth + 1.5;
+  ctx.lineWidth = lineWidth + 1.4;
   ctx.stroke();
   ctx.strokeStyle = color;
   ctx.lineWidth = lineWidth;
@@ -222,13 +248,18 @@ interface HudLayout {
   tapeH: number;
   lh: number;
   baseLw: number;
+  fontMainNum: string;
+  fontUnit: string;
+  fontInfo: string;
+  fontSmall: string;
+  fontTiny: string;
 }
 
 /**
- * 极简高性能 Canvas 2D DCS 衍射平显 HUD：
- * - 零全屏离屏 drawImage 拷贝（直接单批矢量绘制静态框与标尺，避免 3.7MB RGBA 纹理 Blit 回压）；
- * - 接入自适应合成解耦策略（高算力 60Hz 全锐度；低配/4x 节流下自动错峰重绘，非重绘帧零脏纹理）；
- * - 集成 3D->2D 实时目标锁定框（TD Box）、离轴指向箭、DLZ 动态发射区与机载主告警。
+ * 极简高性能 DCS 衍射平显 HUD（Canvas 2D）：
+ * - 严格使用 getContext('2d', { alpha: true })（严禁 desynchronized: true，防止 Android 透明区黑屏）；
+ * - 左右动态滚动空速/高度刻度尺 + 尖角指针卡口读数框 + 1:1 共尺俯仰梯与 FPM；
+ * - 高过载（|Nz| > 5.5G）柔和边缘压暗 + 字体状态缓存 + 零 GC 查找表，1x 单帧 < 2.0ms。
  */
 export class HudCanvas {
   private readonly canvas: HTMLCanvasElement;
@@ -251,12 +282,36 @@ export class HudCanvas {
   private cachedBannerWidth = 156;
   private cachedSubKey = '';
   private cachedSubWidth = 110;
+  private curFont = '';
+  // 热路径数字文本缓存（数值未变时零字符串拼接）
+  private cachedSpdInt = -999999;
+  private cachedSpdStr = '0';
+  private cachedAltInt = -999999;
+  private cachedAltStr = '0';
+  private cachedMachKey = -1;
+  private cachedMachStr = 'M  0.00';
+  private cachedAlphaKey = -99999;
+  private cachedAlphaStr = 'α  0.0°';
+  private cachedNzKey = -99999;
+  private cachedNzStr = 'Nz 1.0G';
+  private cachedAglInt = -999999;
+  private cachedAglStr = 'AGL 0m';
+  private cachedVsiInt = -999999;
+  private cachedVsiStr = 'VSI +0';
+  private cachedPlaKey = '';
+  private cachedPlaStr = '';
+  private cachedFidelityTextKey = '';
+  private cachedFidelityText = '';
+  private cachedRngKey = -1;
+  private cachedRngStr = '';
+  private cachedVcKey = -99999;
+  private cachedVcStr = '';
   private layout: HudLayout;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    // 禁止 desynchronized:true：Android Chromium/Edge 硬件叠层下会丢失透明通道并把清屏像素渲染成不透明纯黑，遮挡底层 WebGL 3D 视景
-    const context = canvas.getContext('2d', { alpha: true });
+    // 严禁 desynchronized: true：Android Chromium/Edge 硬件叠层下会丢失 Alpha 通道导致清屏区域全黑
+    const context = canvas.getContext('2d', HUD_CONTEXT_ATTRIBUTES);
     if (!context) {
       throw new Error('Failed to initialize 2D context for HudCanvas');
     }
@@ -265,31 +320,58 @@ export class HudCanvas {
     this.resize(canvas.clientWidth || 1280, canvas.clientHeight || 720);
   }
 
+  private setFont(font: string): void {
+    if (this.curFont !== font) {
+      this.curFont = font;
+      this.ctx.font = font;
+    }
+  }
+
   private computeLayout(W: number, H: number): HudLayout {
     const compact = H < 460 || W < 820;
     const cx = W * 0.5;
     const cy = H * 0.5;
-    const ladderR = Math.min(W * 0.2, H * (compact ? 0.27 : 0.28));
+    const ladderR = Math.min(W * 0.2, H * (compact ? 0.265 : 0.28));
     const pxPerDeg = ladderR / 18;
-    const halfW = compact ? 40 : 54;
-    const topTapeY = compact ? 52 : 62;
-    const hdgW = compact ? 184 : 244;
-    const boxW = compact ? 70 : 84;
-    const tapeH = compact ? 116 : 172;
-    const leftX = compact ? Math.max(14, cx - ladderR - 90) : Math.max(26, cx - ladderR - 134);
+    const halfW = compact ? 38 : 54;
+    const topTapeY = compact ? 50 : 62;
+    const hdgW = compact ? 184 : 246;
+    const boxW = compact ? 66 : 80;
+    const tapeH = compact ? 114 : 180;
+    const leftX = compact ? Math.max(12, cx - ladderR - 96) : Math.max(24, cx - ladderR - 144);
     const rightX = compact
-      ? Math.min(W - boxW - 14, cx + ladderR + 20)
-      : Math.min(W - boxW - 26, cx + ladderR + 50);
-    const lh = compact ? 14 : 17;
-    const baseLw = compact ? 1.25 : 1.55;
-    return { compact, cx, cy, ladderR, pxPerDeg, halfW, topTapeY, hdgW, leftX, rightX, boxW, tapeH, lh, baseLw };
+      ? Math.min(W - boxW - 16, cx + ladderR + 30)
+      : Math.min(W - boxW - 28, cx + ladderR + 62);
+    const lh = compact ? 13.5 : 16.5;
+    const baseLw = compact ? 1.2 : 1.5;
+    return {
+      compact,
+      cx,
+      cy,
+      ladderR,
+      pxPerDeg,
+      halfW,
+      topTapeY,
+      hdgW,
+      leftX,
+      rightX,
+      boxW,
+      tapeH,
+      lh,
+      baseLw,
+      fontMainNum: compact ? '700 12px ui-monospace, monospace' : '700 14px ui-monospace, monospace',
+      fontUnit: '700 8px ui-monospace, monospace',
+      fontInfo: compact ? '700 9.5px ui-monospace, monospace' : '700 11px ui-monospace, monospace',
+      fontSmall: compact ? '700 9px ui-monospace, monospace' : '700 10px ui-monospace, monospace',
+      fontTiny: compact ? '600 8.5px ui-monospace, monospace' : '600 9.5px ui-monospace, monospace'
+    };
   }
 
   public updateAdaptivePolicy(frameIntervalEmaMs: number, nowMs: number): void {
-    if (nowMs - this.lastPolicyAdjustMs < 400) return;
+    if (nowMs - this.lastPolicyAdjustMs < 1200) return;
     const next = computeHudAdaptivePolicy(frameIntervalEmaMs);
     this.minIntervalMs = next.minIntervalMs;
-    if (Math.abs(next.pixelScale - this.pixelScale) >= 0.1) {
+    if (Math.abs(next.pixelScale - this.pixelScale) >= 0.14) {
       this.lastPolicyAdjustMs = nowMs;
       this.pixelScale = next.pixelScale;
       this.applyCanvasBufferSize();
@@ -297,11 +379,12 @@ export class HudCanvas {
   }
 
   private applyCanvasBufferSize(): void {
-    const nextDpr = Math.max(0.6, Number((this.baseDpr * this.pixelScale).toFixed(2)));
-    if (Math.abs(nextDpr - this.effectiveDpr) >= 0.04 || this.canvas.width === 0) {
+    const nextDpr = Math.max(0.65, Number((this.baseDpr * this.pixelScale).toFixed(2)));
+    if (Math.abs(nextDpr - this.effectiveDpr) >= 0.06 || this.canvas.width === 0) {
       this.effectiveDpr = nextDpr;
       this.canvas.width = Math.max(1, Math.round(this.width * this.effectiveDpr));
       this.canvas.height = Math.max(1, Math.round(this.height * this.effectiveDpr));
+      this.curFont = '';
       this.dirty = true;
     }
   }
@@ -328,35 +411,157 @@ export class HudCanvas {
     this.baseDpr = isCompact ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.25);
     this.width = cssWidth;
     this.height = cssHeight;
-    this.effectiveDpr = Math.max(0.6, Number((this.baseDpr * this.pixelScale).toFixed(2)));
+    this.effectiveDpr = Math.max(0.65, Number((this.baseDpr * this.pixelScale).toFixed(2)));
     this.canvas.width = Math.max(1, Math.round(cssWidth * this.effectiveDpr));
     this.canvas.height = Math.max(1, Math.round(cssHeight * this.effectiveDpr));
     this.layout = this.computeLayout(cssWidth, cssHeight);
     this.cachedBannerKey = '';
     this.cachedSubKey = '';
+    this.curFont = '';
     this.dirty = true;
   }
 
-  private drawStaticChrome(ctx: CanvasRenderingContext2D, L: HudLayout): void {
+  /**
+   * 绘制高过载柔和边缘压暗（仅 |Nz| > 5.5G 时触发，常态 1G 零开销）
+   */
+  private drawGlocVignette(ctx: CanvasRenderingContext2D, W: number, H: number, nzG: number): void {
+    const alpha = computeGlocVignetteAlpha(nzG);
+    if (alpha <= 0.01) return;
+    const isNeg = nzG < 0;
+    const rgb = isNeg ? '110, 14, 16' : '2, 5, 9';
+    const rInner = Math.min(W, H) * 0.34;
+    const rOuter = Math.max(W, H) * 0.64;
+    const grad = ctx.createRadialGradient(W * 0.5, H * 0.5, rInner, W * 0.5, H * 0.5, rOuter);
+    grad.addColorStop(0, `rgba(${rgb}, 0)`);
+    grad.addColorStop(0.65, `rgba(${rgb}, ${(alpha * 0.45).toFixed(3)})`);
+    grad.addColorStop(1, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  /**
+   * 绘制左右动态滚动空速/高度刻度尺 + 尖角指针读数卡口（DCS F-16/F/A-18 光学平显布局）
+   */
+  private drawScrollingTapesAndChrome(
+    ctx: CanvasRenderingContext2D,
+    L: HudLayout,
+    airspeed: number,
+    altM: number
+  ): void {
     const hdgHalf = L.hdgW * 0.5;
-    // 批量暗透底条（单 fillStyle）
+    const lBarX = L.leftX + L.boxW + 7;
+    const rBarX = L.rightX - 7;
+    const tapeTop = L.cy - L.tapeH * 0.5;
+    const tapeBot = L.cy + L.tapeH * 0.5;
+
+    // 1. 批量绘制暗透底条（1 次 fillStyle）
     ctx.fillStyle = HUD_BACKDROP;
-    ctx.fillRect(L.cx - hdgHalf - 4, L.topTapeY - 22, L.hdgW + 8, 23);
-    ctx.fillRect(L.leftX - 4, L.cy - 35, L.boxW + 8, 17);
-    ctx.fillRect(L.leftX - 4, L.cy + 16, L.boxW + 10, L.lh * 3 + 6);
-    ctx.fillRect(L.rightX - 4, L.cy + 16, L.boxW + 10, L.lh * 3 + 6);
+    ctx.fillRect(L.cx - hdgHalf - 4, L.topTapeY - 21, L.hdgW + 8, 22);
+    ctx.fillRect(L.leftX - 3, L.cy - 34, L.boxW + 6, 16);
+    ctx.fillRect(L.leftX - 3, L.cy + 18, L.boxW + 8, L.lh * 3 + 5);
+    ctx.fillRect(L.rightX - 3, L.cy + 18, L.boxW + 8, L.lh * 3 + 5);
 
-    // 批量读数框底色
+    // 2. 动态滚动空速（左）与高度（右）刻度尺
+    const spdPxPerUnit = L.tapeH / 160; // 可视窗口 160 m/s
+    const minSpdTick = Math.max(0, Math.floor((airspeed - 90) / 10) * 10);
+    const maxSpdTick = Math.min(1500, Math.ceil((airspeed + 90) / 10) * 10);
+
+    const altPxPerUnit = L.tapeH / 1400; // 可视窗口 1400 m
+    const minAltTick = Math.max(0, Math.floor((altM - 800) / 100) * 100);
+    const maxAltTick = Math.min(30000, Math.ceil((altM + 800) / 100) * 100);
+
+    // 合并左右竖脊与全部动态刻度线为 1 次 stroke
+    ctx.beginPath();
+    ctx.moveTo(lBarX, tapeTop);
+    ctx.lineTo(lBarX, tapeBot);
+    ctx.moveTo(rBarX, tapeTop);
+    ctx.lineTo(rBarX, tapeBot);
+    for (let s = minSpdTick; s <= maxSpdTick; s += 10) {
+      const y = L.cy - (s - airspeed) * spdPxPerUnit;
+      if (y < tapeTop || y > tapeBot) continue;
+      const major = s % 50 === 0;
+      ctx.moveTo(lBarX, y);
+      ctx.lineTo(lBarX - (major ? 7 : 3.5), y);
+    }
+    for (let a = minAltTick; a <= maxAltTick; a += 100) {
+      const y = L.cy - (a - altM) * altPxPerUnit;
+      if (y < tapeTop || y > tapeBot) continue;
+      const major = a % 500 === 0;
+      ctx.moveTo(rBarX, y);
+      ctx.lineTo(rBarX + (major ? 7 : 3.5), y);
+    }
+    ctx.strokeStyle = HUD_GREEN_TICK;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // 滚动刻度数字（避开中央读数框 16px 区间，零重叠）
+    this.setFont(L.fontTiny);
+    ctx.fillStyle = HUD_GREEN_SOFT;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'right';
+    for (let s = minSpdTick; s <= maxSpdTick; s += 10) {
+      if (s % 50 !== 0) continue;
+      const y = L.cy - (s - airspeed) * spdPxPerUnit;
+      if (y < tapeTop + 5 || y > tapeBot - 5 || Math.abs(y - L.cy) < 18) continue;
+      const lbl = SPD_TAPE_LABELS[s / 50];
+      if (lbl) ctx.fillText(lbl, lBarX - 9, y);
+    }
+    ctx.textAlign = 'left';
+    for (let a = minAltTick; a <= maxAltTick; a += 100) {
+      if (a % 500 !== 0) continue;
+      const y = L.cy - (a - altM) * altPxPerUnit;
+      if (y < tapeTop + 5 || y > tapeBot - 5 || Math.abs(y - L.cy) < 18) continue;
+      const lbl = ALT_TAPE_LABELS[a / 500];
+      if (lbl) ctx.fillText(lbl, rBarX + 9, y);
+    }
+    ctx.textBaseline = 'alphabetic';
+
+    // 3. 尖角指针卡口读数框（覆盖刻度中央） + 航向读数框 + 固定机头水线 (-W-)
+    const boxHalfH = 14;
     ctx.fillStyle = HUD_PANEL_BG;
+    // 航向框
     ctx.fillRect(L.cx - 22, L.topTapeY + 4, 44, 17);
-    ctx.fillRect(L.leftX, L.cy - 15, L.boxW, 30);
-    ctx.fillRect(L.rightX, L.cy - 15, L.boxW, 30);
+    // 左空速尖角框
+    ctx.beginPath();
+    ctx.moveTo(L.leftX, L.cy - boxHalfH);
+    ctx.lineTo(L.leftX + L.boxW, L.cy - boxHalfH);
+    ctx.lineTo(lBarX - 1, L.cy);
+    ctx.lineTo(L.leftX + L.boxW, L.cy + boxHalfH);
+    ctx.lineTo(L.leftX, L.cy + boxHalfH);
+    ctx.closePath();
+    ctx.fill();
+    // 右高度尖角框
+    ctx.beginPath();
+    ctx.moveTo(L.rightX + L.boxW, L.cy - boxHalfH);
+    ctx.lineTo(L.rightX, L.cy - boxHalfH);
+    ctx.lineTo(rBarX + 1, L.cy);
+    ctx.lineTo(L.rightX, L.cy + boxHalfH);
+    ctx.lineTo(L.rightX + L.boxW, L.cy + boxHalfH);
+    ctx.closePath();
+    ctx.fill();
 
-    // 读数框边框 + 固定机头水线 (-W-) 单次路径批处理
+    // 单批描边：航向框 + 航向三角游标 + 左右尖角读数框 + 中央机头水线 (-W-)
     ctx.beginPath();
     ctx.rect(L.cx - 22, L.topTapeY + 4, 44, 17);
-    ctx.rect(L.leftX, L.cy - 15, L.boxW, 30);
-    ctx.rect(L.rightX, L.cy - 15, L.boxW, 30);
+    ctx.moveTo(L.cx, L.topTapeY + 1);
+    ctx.lineTo(L.cx - 3.5, L.topTapeY + 4);
+    ctx.lineTo(L.cx + 3.5, L.topTapeY + 4);
+    ctx.closePath();
+    // 左框
+    ctx.moveTo(L.leftX, L.cy - boxHalfH);
+    ctx.lineTo(L.leftX + L.boxW, L.cy - boxHalfH);
+    ctx.lineTo(lBarX - 1, L.cy);
+    ctx.lineTo(L.leftX + L.boxW, L.cy + boxHalfH);
+    ctx.lineTo(L.leftX, L.cy + boxHalfH);
+    ctx.closePath();
+    // 右框
+    ctx.moveTo(L.rightX + L.boxW, L.cy - boxHalfH);
+    ctx.lineTo(L.rightX, L.cy - boxHalfH);
+    ctx.lineTo(rBarX + 1, L.cy);
+    ctx.lineTo(L.rightX, L.cy + boxHalfH);
+    ctx.lineTo(L.rightX + L.boxW, L.cy + boxHalfH);
+    ctx.closePath();
+    // 机头水线 (-W-)
     ctx.moveTo(L.cx - 17, L.cy);
     ctx.lineTo(L.cx - 6.5, L.cy);
     ctx.lineTo(L.cx - 3.2, L.cy + 4.5);
@@ -366,25 +571,6 @@ export class HudCanvas {
     ctx.lineTo(L.cx + 17, L.cy);
     ctx.strokeStyle = HUD_GREEN;
     ctx.lineWidth = L.baseLw;
-    ctx.stroke();
-
-    // 左右标尺竖线与刻度
-    ctx.beginPath();
-    const lBarX = L.leftX + L.boxW + 5;
-    const rBarX = L.rightX - 5;
-    ctx.moveTo(lBarX, L.cy - L.tapeH * 0.5);
-    ctx.lineTo(lBarX, L.cy + L.tapeH * 0.5);
-    ctx.moveTo(rBarX, L.cy - L.tapeH * 0.5);
-    ctx.lineTo(rBarX, L.cy + L.tapeH * 0.5);
-    for (let k = -2; k <= 2; k++) {
-      const ty = L.cy + k * (L.tapeH * 0.22);
-      ctx.moveTo(lBarX, ty);
-      ctx.lineTo(lBarX - 5, ty);
-      ctx.moveTo(rBarX, ty);
-      ctx.lineTo(rBarX + 5, ty);
-    }
-    ctx.strokeStyle = HUD_GREEN_SOFT;
-    ctx.lineWidth = 1.1;
     ctx.stroke();
   }
 
@@ -408,7 +594,6 @@ export class HudCanvas {
     if (seq === this.lastRenderedSeq && !this.dirty) {
       return false;
     }
-    // 重度负载错峰门控：非重绘帧保持 Canvas 干净，合成器直接复用已上传纹理
     if (!this.dirty && this.minIntervalMs > 0 && nowMs - this.lastDrawWallMs < this.minIntervalMs) {
       return false;
     }
@@ -423,9 +608,6 @@ export class HudCanvas {
     ctx.setTransform(this.effectiveDpr, 0, 0, this.effectiveDpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     ctx.setLineDash(SOLID_DASH as number[]);
-
-    // 直接矢量绘制静态边框与水线（零全屏离屏 Blit 开销）
-    this.drawStaticChrome(ctx, L);
 
     const q0 = frame[TF_F_Q0]!;
     const q1 = frame[TF_F_Q1]!;
@@ -454,6 +636,12 @@ export class HudCanvas {
     const mode = modeFromCode(frame[TF_F_MODE]!);
     const tableWeight = frame[TF_L_WEIGHT]!;
 
+    // 高过载（>5.5G）柔和边缘压暗（常态 1G 零开销）
+    this.drawGlocVignette(ctx, W, H, nzG);
+
+    // 左右动态滚动刻度尺 + 读数卡口 + 中央机头水线
+    this.drawScrollingTapesAndChrome(ctx, L, airspeed, altM);
+
     // ==================== 1. 中央衍射俯仰梯 ====================
     const thetaDeg = theta * RAD2DEG;
     const minPitch = Math.max(-90, Math.floor((thetaDeg - 22) / 5) * 5);
@@ -462,7 +650,7 @@ export class HudCanvas {
 
     ctx.save();
     ctx.beginPath();
-    ctx.rect(L.cx - L.ladderR * 1.15, L.cy - L.ladderR * 0.92, L.ladderR * 2.3, L.ladderR * 1.84);
+    ctx.rect(L.cx - L.ladderR * 1.15, L.cy - L.ladderR * 0.9, L.ladderR * 2.3, L.ladderR * 1.8);
     ctx.clip();
     ctx.translate(L.cx, L.cy);
     ctx.rotate(-phi);
@@ -471,28 +659,34 @@ export class HudCanvas {
     for (let deg = minPitch; deg <= maxPitch; deg += 5) {
       if (deg <= 0) continue;
       const y = (thetaDeg - deg) * L.pxPerDeg;
-      ctx.moveTo(-L.halfW, y + 5);
-      ctx.lineTo(-L.halfW, y);
+      const w = deg % 10 === 0 ? L.halfW : L.halfW * 0.72;
+      ctx.moveTo(-w, y + 4.5);
+      ctx.lineTo(-w, y);
       ctx.lineTo(-gap, y);
       ctx.moveTo(gap, y);
-      ctx.lineTo(L.halfW, y);
-      ctx.lineTo(L.halfW, y + 5);
+      ctx.lineTo(w, y);
+      ctx.lineTo(w, y + 4.5);
     }
-    strokeOutlined(ctx, HUD_GREEN, L.baseLw);
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.lineWidth = L.baseLw;
+    ctx.stroke();
 
     ctx.setLineDash(NEG_PITCH_DASH as number[]);
     ctx.beginPath();
     for (let deg = minPitch; deg <= maxPitch; deg += 5) {
       if (deg >= 0) continue;
       const y = (thetaDeg - deg) * L.pxPerDeg;
-      ctx.moveTo(-L.halfW, y - 5);
-      ctx.lineTo(-L.halfW, y);
+      const w = deg % 10 === 0 ? L.halfW : L.halfW * 0.72;
+      ctx.moveTo(-w, y - 4.5);
+      ctx.lineTo(-w, y);
       ctx.lineTo(-gap, y);
       ctx.moveTo(gap, y);
-      ctx.lineTo(L.halfW, y);
-      ctx.lineTo(L.halfW, y - 5);
+      ctx.lineTo(w, y);
+      ctx.lineTo(w, y - 4.5);
     }
-    strokeOutlined(ctx, HUD_GREEN, L.baseLw);
+    ctx.strokeStyle = HUD_GREEN;
+    ctx.lineWidth = L.baseLw;
+    ctx.stroke();
     ctx.setLineDash(SOLID_DASH as number[]);
 
     if (minPitch <= 0 && maxPitch >= 0) {
@@ -502,14 +696,15 @@ export class HudCanvas {
       ctx.lineTo(-22, y0);
       ctx.moveTo(22, y0);
       ctx.lineTo(L.ladderR * 1.02, y0);
-      strokeOutlined(ctx, HUD_GREEN, L.compact ? 1.5 : 1.9);
+      strokeOutlined(ctx, HUD_GREEN, L.compact ? 1.45 : 1.8);
     }
 
-    ctx.font = L.compact ? '700 9.5px ui-monospace, monospace' : '700 10.5px ui-monospace, monospace';
+    // DCS 规范：每 10° 标注俯仰角数字（5° 短杠不标字），更清爽且削减一半 fillText 开销
+    this.setFont(L.fontSmall);
     ctx.textBaseline = 'middle';
     ctx.fillStyle = HUD_GREEN;
     for (let deg = minPitch; deg <= maxPitch; deg += 5) {
-      if (deg === 0) continue;
+      if (deg === 0 || deg % 10 !== 0) continue;
       const y = (thetaDeg - deg) * L.pxPerDeg;
       const lbl = PITCH_LABELS[Math.abs(deg)]!;
       ctx.textAlign = 'right';
@@ -518,6 +713,7 @@ export class HudCanvas {
       ctx.fillText(lbl, L.halfW + 4, y);
     }
     ctx.restore();
+    this.curFont = '';
 
     // 速度矢量标记 FPM（与俯仰梯严格 1.0x 共尺）
     const fpmOff = computeFpmScreenOffset(alphaDeg, betaDeg, L.pxPerDeg, L.ladderR);
@@ -551,10 +747,10 @@ export class HudCanvas {
       ctx.lineTo(x, L.topTapeY - (major ? 7 : 3.5));
     }
     ctx.strokeStyle = HUD_GREEN;
-    ctx.lineWidth = L.compact ? 1.15 : 1.35;
+    ctx.lineWidth = L.compact ? 1.15 : 1.3;
     ctx.stroke();
 
-    ctx.font = L.compact ? '700 9.5px ui-monospace, monospace' : '700 10.5px ui-monospace, monospace';
+    this.setFont(L.fontSmall);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
     ctx.fillStyle = HUD_GREEN;
@@ -563,7 +759,7 @@ export class HudCanvas {
       if (x < L.cx - hdgHalf || x > L.cx + hdgHalf) continue;
       if (((d % 10) + 10) % 10 !== 0) continue;
       const idx = (((d % 360) + 360) % 360) / 10;
-      ctx.fillText(HDG_CARDINALS[idx]!, x, L.topTapeY - 10);
+      ctx.fillText(HDG_CARDINALS[idx]!, x, L.topTapeY - 9.5);
     }
 
     const hdgIdx = ((Math.round(hdgDeg) % 360) + 360) % 360;
@@ -571,43 +767,78 @@ export class HudCanvas {
 
     this.drawFidelityBanner(ctx, L.cx, L.topTapeY + 25, fidelity, tableWeight, frame, L.compact);
 
-    // ==================== 3. 左右核心飞行数字 ====================
-    ctx.font = L.compact ? '700 12.5px ui-monospace, monospace' : '700 14.5px ui-monospace, monospace';
+    // ==================== 3. 左右核心飞行数字（带字符串缓存，零热路径分配） ====================
+    const spdInt = Math.round(airspeed);
+    if (spdInt !== this.cachedSpdInt) {
+      this.cachedSpdInt = spdInt;
+      this.cachedSpdStr = String(spdInt);
+    }
+    const altInt = Math.round(altM);
+    if (altInt !== this.cachedAltInt) {
+      this.cachedAltInt = altInt;
+      this.cachedAltStr = String(altInt);
+    }
+    const machKey = Math.round(mach * 100);
+    if (machKey !== this.cachedMachKey) {
+      this.cachedMachKey = machKey;
+      this.cachedMachStr = `M  ${(machKey / 100).toFixed(2)}`;
+    }
+    const alphaKey = Math.round(alphaDeg * 10);
+    if (alphaKey !== this.cachedAlphaKey) {
+      this.cachedAlphaKey = alphaKey;
+      this.cachedAlphaStr = `α  ${(alphaKey / 10).toFixed(1)}°`;
+    }
+    const nzKey = Math.round(nzG * 10);
+    if (nzKey !== this.cachedNzKey) {
+      this.cachedNzKey = nzKey;
+      this.cachedNzStr = `Nz ${(nzKey / 10).toFixed(1)}G`;
+    }
+    const aglInt = Math.round(aglM);
+    if (aglInt !== this.cachedAglInt) {
+      this.cachedAglInt = aglInt;
+      this.cachedAglStr = `AGL ${aglInt}m`;
+    }
+    const vsiInt = Math.round(vsiMS);
+    if (vsiInt !== this.cachedVsiInt) {
+      this.cachedVsiInt = vsiInt;
+      this.cachedVsiStr = `VSI ${vsiInt >= 0 ? '+' : ''}${vsiInt}`;
+    }
+
+    this.setFont(L.fontMainNum);
     ctx.textAlign = 'right';
     ctx.fillStyle = HUD_GREEN;
-    ctx.fillText(String(Math.round(airspeed)), L.leftX + L.boxW - 21, L.cy + 4);
-    ctx.fillText(String(Math.round(altM)), L.rightX + L.boxW - 15, L.cy + 4);
+    ctx.fillText(this.cachedSpdStr, L.leftX + L.boxW - 19, L.cy + 4);
+    ctx.fillText(this.cachedAltStr, L.rightX + L.boxW - 13, L.cy + 4);
 
-    ctx.font = '700 8.5px ui-monospace, monospace';
+    this.setFont(L.fontUnit);
     ctx.fillStyle = HUD_GREEN_SOFT;
-    ctx.fillText('m/s', L.leftX + L.boxW - 4, L.cy + 4);
-    ctx.fillText('m', L.rightX + L.boxW - 4, L.cy + 4);
+    ctx.fillText('m/s', L.leftX + L.boxW - 3, L.cy + 4);
+    ctx.fillText('m', L.rightX + L.boxW - 3, L.cy + 4);
 
     const alphaAbs = Math.abs(alphaDeg);
     const alphaColor = alphaAbs > 28 ? HUD_RED : alphaAbs > 18 ? HUD_AMBER : HUD_GREEN;
     const nzAbs = Math.abs(nzG);
     const nzColor = nzAbs > 7.5 ? HUD_RED : nzAbs > 5.5 ? HUD_AMBER : HUD_GREEN;
 
-    const infoFont = L.compact ? '700 10px ui-monospace, monospace' : '700 11.5px ui-monospace, monospace';
-    ctx.font = infoFont;
+    this.setFont(L.fontInfo);
     ctx.textAlign = 'left';
 
-    const leftInfoY = L.cy + 27;
+    const leftInfoY = L.cy + 28;
     ctx.fillStyle = HUD_CYAN;
     ctx.fillText(mode.toUpperCase(), L.leftX, L.cy - 22);
     ctx.fillStyle = HUD_GREEN;
-    ctx.fillText(`M  ${mach.toFixed(2)}`, L.leftX, leftInfoY);
+    ctx.fillText(this.cachedMachStr, L.leftX, leftInfoY);
     ctx.fillStyle = alphaColor;
-    ctx.fillText(`α  ${alphaDeg.toFixed(1)}°`, L.leftX, leftInfoY + L.lh);
+    ctx.fillText(this.cachedAlphaStr, L.leftX, leftInfoY + L.lh);
     ctx.fillStyle = nzColor;
-    ctx.fillText(`Nz ${nzG.toFixed(1)}G`, L.leftX, leftInfoY + L.lh * 2);
+    ctx.fillText(this.cachedNzStr, L.leftX, leftInfoY + L.lh * 2);
 
     const lowAltWarn = aglM < 150 && vsiMS < -12;
-    const rightInfoY = L.cy + 27;
+    const rightInfoY = L.cy + 28;
     ctx.fillStyle = lowAltWarn ? HUD_RED : HUD_GREEN;
-    ctx.fillText(`AGL ${Math.round(aglM)}m`, L.rightX, rightInfoY);
+    ctx.fillText(this.cachedAglStr, L.rightX, rightInfoY);
     ctx.fillStyle = HUD_GREEN;
-    ctx.fillText(`VSI ${vsiMS >= 0 ? '+' : ''}${Math.round(vsiMS)}`, L.rightX, rightInfoY + L.lh);
+    ctx.fillText(this.cachedVsiStr, L.rightX, rightInfoY + L.lh);
     const gearDn = frame[TF_F_GEAR_DEPLOYED]! > 0.5;
     const wow = Math.round(frame[TF_F_GEAR_CONTACT]!) > 0;
     ctx.fillStyle = wow ? HUD_AMBER : gearDn ? HUD_CYAN : HUD_GREEN_SOFT;
@@ -654,7 +885,6 @@ export class HudCanvas {
     if (st.active) {
       const tx = st.screenXNorm * W;
       const ty = st.screenYNorm * H;
-      const rngKm = (tactical.targetRangeM / 1000).toFixed(1);
 
       if (st.onScreen) {
         const s = L.compact ? 9 : 11;
@@ -667,15 +897,24 @@ export class HudCanvas {
           ctx.lineTo(tx - s - 5, ty);
           ctx.closePath();
         }
-        strokeOutlined(ctx, boxColor, 1.4);
+        strokeOutlined(ctx, boxColor, 1.35);
 
-        ctx.font = L.compact ? '700 9px ui-monospace, monospace' : '700 10px ui-monospace, monospace';
+        this.setFont(L.fontSmall);
         ctx.textAlign = 'left';
         ctx.fillStyle = boxColor;
-        ctx.fillText(`${rngKm}km`, tx + s + 5, ty - 2);
+        const rngKey = Math.round(tactical.targetRangeM / 100);
+        if (rngKey !== this.cachedRngKey) {
+          this.cachedRngKey = rngKey;
+          this.cachedRngStr = `${(rngKey / 10).toFixed(1)}km`;
+        }
+        ctx.fillText(this.cachedRngStr, tx + s + 5, ty - 2);
         ctx.fillStyle = HUD_GREEN_SOFT;
-        const vcSign = tactical.closureRateMS >= 0 ? '+' : '';
-        ctx.fillText(`Vc ${vcSign}${Math.round(tactical.closureRateMS)}`, tx + s + 5, ty + 9);
+        const vcInt = Math.round(tactical.closureRateMS);
+        if (vcInt !== this.cachedVcKey) {
+          this.cachedVcKey = vcInt;
+          this.cachedVcStr = `Vc ${vcInt >= 0 ? '+' : ''}${vcInt}`;
+        }
+        ctx.fillText(this.cachedVcStr, tx + s + 5, ty + 9);
       } else {
         const r = Math.min(L.ladderR * 1.25, Math.min(W, H) * 0.36);
         const ax = L.cx + Math.cos(st.edgeAngleRad) * r;
@@ -697,7 +936,7 @@ export class HudCanvas {
 
     if (tactical.remainingVehicles > 0) {
       const dlzX = L.rightX + L.boxW + (L.compact ? 10 : 14);
-      if (dlzX + 14 < W) {
+      if (dlzX + 12 < W) {
         const dlzH = L.compact ? 74 : 96;
         const dlzTop = L.cy - dlzH * 0.5;
         const rSpan = Math.max(100, tactical.rMaxM - tactical.rMinM);
@@ -715,7 +954,7 @@ export class HudCanvas {
         ctx.lineTo(dlzX + 7, dlzTop + dlzH);
         ctx.stroke();
 
-        ctx.fillStyle = tactical.inNoEscapeZone ? 'rgba(245, 166, 35, 0.55)' : 'rgba(50, 255, 128, 0.28)';
+        ctx.fillStyle = tactical.inNoEscapeZone ? 'rgba(245, 166, 35, 0.55)' : 'rgba(54, 255, 136, 0.28)';
         ctx.fillRect(dlzX + 1, rNeY, 5, dlzTop + dlzH - rNeY);
 
         const caretY = dlzTop + (1 - tactical.dlzRatio) * dlzH;
@@ -728,7 +967,7 @@ export class HudCanvas {
         ctx.fill();
 
         if (tactical.shootCue) {
-          ctx.font = '700 9.5px ui-monospace, monospace';
+          this.setFont(L.fontSmall);
           ctx.textAlign = 'center';
           ctx.fillStyle = HUD_AMBER;
           ctx.fillText('SHOOT', L.cx, L.cy + L.ladderR * 0.88);
@@ -751,10 +990,10 @@ export class HudCanvas {
     ctx.fillStyle = isCrit ? 'rgba(68, 12, 14, 0.88)' : 'rgba(56, 36, 8, 0.86)';
     ctx.fillRect(L.cx - bw * 0.5, wy - bh * 0.5, bw, bh);
     ctx.strokeStyle = col;
-    ctx.lineWidth = 1.6;
+    ctx.lineWidth = 1.5;
     ctx.strokeRect(L.cx - bw * 0.5, wy - bh * 0.5, bw, bh);
 
-    ctx.font = L.compact ? '700 10.5px ui-monospace, monospace' : '700 12px ui-monospace, monospace';
+    this.setFont(L.fontInfo);
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = isCrit ? '#ffe4e6' : '#fef3c7';
@@ -773,13 +1012,18 @@ export class HudCanvas {
   ): void {
     const style = getFidelityBadgeStyle(fidelity);
     const isWarn = fidelity === 'synthetic_extension' || fidelity === 'illustrative';
-    const text = compact
-      ? `${style.labelZh} w=${tableWeight.toFixed(2)}`
-      : `${style.labelZh} / ${style.labelEn}  w=${tableWeight.toFixed(2)}`;
+    const wKey = Math.round(tableWeight * 100);
+    const fTextKey = `${fidelity}|${compact ? 1 : 0}|${wKey}`;
+    if (fTextKey !== this.cachedFidelityTextKey) {
+      this.cachedFidelityTextKey = fTextKey;
+      const wStr = (wKey / 100).toFixed(2);
+      this.cachedFidelityText = compact
+        ? `${style.labelZh} w=${wStr}`
+        : `${style.labelZh} / ${style.labelEn}  w=${wStr}`;
+    }
+    const text = this.cachedFidelityText;
 
-    ctx.font = compact
-      ? '700 9px ui-monospace, monospace'
-      : '700 10px ui-monospace, monospace';
+    this.setFont(this.layout.fontSmall);
     const bannerKey = `${fidelity}|${compact ? 1 : 0}`;
     if (bannerKey !== this.cachedBannerKey) {
       this.cachedBannerKey = bannerKey;
@@ -817,7 +1061,7 @@ export class HudCanvas {
             ? 'CUSTOM FCS'
             : `保护性慢放 ${slowPct}%`;
       const subY = y + boxH + 3;
-      ctx.font = '700 9px ui-monospace, monospace';
+      this.setFont(this.layout.fontSmall);
       const subKey = `${customFcs ? 1 : 0}|${slowMo ? 1 : 0}`;
       if (subKey !== this.cachedSubKey) {
         this.cachedSubKey = subKey;
@@ -899,14 +1143,14 @@ export class HudCanvas {
   ): void {
     ctx.fillStyle = HUD_PANEL_BG;
     ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = 'rgba(50, 255, 128, 0.38)';
+    ctx.strokeStyle = 'rgba(54, 255, 136, 0.38)';
     ctx.lineWidth = 1;
     ctx.strokeRect(x, y, w, h);
 
     const r = compact ? 13 : 16;
     const rcx = x + r + 8;
     const rcy = y + h * 0.5;
-    ctx.strokeStyle = 'rgba(50, 255, 128, 0.42)';
+    ctx.strokeStyle = 'rgba(54, 255, 136, 0.42)';
     ctx.beginPath();
     ctx.arc(rcx, rcy, r, 0, Math.PI * 2);
     ctx.moveTo(rcx - r, rcy);
@@ -921,16 +1165,19 @@ export class HudCanvas {
     ctx.fill();
 
     const tx = rcx + r + 8;
-    ctx.font = compact ? '700 9px ui-monospace, monospace' : '700 10px ui-monospace, monospace';
+    this.setFont(this.layout.fontSmall);
     ctx.textAlign = 'left';
     ctx.fillStyle = HUD_GREEN;
     ctx.fillText(tvc.label, tx, y + (compact ? 12 : 15));
+    const thrPct = Math.round(throttle * 100);
+    const knInt = Math.round(thrustKn);
+    const plaKey = `${thrPct}|${abLit ? 1 : 0}|${knInt}`;
+    if (plaKey !== this.cachedPlaKey) {
+      this.cachedPlaKey = plaKey;
+      this.cachedPlaStr = `PLA ${thrPct}% ${abLit ? 'A/B' : 'MIL'} ${knInt}kN`;
+    }
     ctx.fillStyle = abLit ? HUD_AMBER : '#b8f7cf';
-    ctx.fillText(
-      `PLA ${(throttle * 100).toFixed(0)}% ${abLit ? 'A/B' : 'MIL'} ${thrustKn.toFixed(0)}kN`,
-      tx,
-      y + (compact ? 24 : 29)
-    );
+    ctx.fillText(this.cachedPlaStr, tx, y + (compact ? 24 : 29));
 
     const fuelFrac = Math.max(0, Math.min(1, fuelKg / fuelMaxKg));
     const barW = Math.max(20, w - (tx - x) - 8);
@@ -956,23 +1203,23 @@ export class HudCanvas {
 
     ctx.fillStyle = HUD_PANEL_BG;
     ctx.fillRect(x, y, w, h);
-    ctx.strokeStyle = 'rgba(50, 255, 128, 0.38)';
+    ctx.strokeStyle = 'rgba(54, 255, 136, 0.38)';
     ctx.lineWidth = 1;
     ctx.strokeRect(x, y, w, h);
 
-    ctx.font = compact ? '700 9px ui-monospace, monospace' : '700 10px ui-monospace, monospace';
+    this.setFont(this.layout.fontSmall);
     ctx.textAlign = 'left';
     ctx.fillStyle = HUD_GREEN;
     ctx.fillText(`SMS (${vCount})`, x + 7, y + (compact ? 12 : 15));
 
     if (vCount === 0) {
-      ctx.font = '600 9px ui-monospace, monospace';
+      this.setFont(this.layout.fontTiny);
       ctx.fillStyle = '#8ea1b2';
       ctx.fillText('CLEAN CONFIG', x + 7, y + (compact ? 28 : 33));
       return;
     }
 
-    ctx.font = compact ? '600 8.5px ui-monospace, monospace' : '600 9.5px ui-monospace, monospace';
+    this.setFont(this.layout.fontTiny);
     const rowStep = compact ? 13 : 16;
     for (let i = 0; i < Math.min(vCount, 2); i++) {
       const base = TF_VEHICLES_OFFSET + i * VEHICLE_BLOCK_STRIDE;

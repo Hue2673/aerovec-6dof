@@ -1,23 +1,16 @@
 import {
-  AdditiveBlending,
   BackSide,
   BoxGeometry,
   BufferAttribute,
   BufferGeometry,
   CanvasTexture,
-  CapsuleGeometry,
   ClampToEdgeWrapping,
   Color,
-  ConeGeometry,
   CylinderGeometry,
-  DirectionalLight,
   DoubleSide,
   DynamicDrawUsage,
-  ExtrudeGeometry,
   FogExp2,
-  GridHelper,
   Group,
-  HemisphereLight,
   InstancedMesh,
   LessEqualDepth,
   Line,
@@ -26,8 +19,6 @@ import {
   Matrix4,
   Mesh,
   MeshBasicMaterial,
-  MeshLambertMaterial,
-  MeshPhongMaterial,
   NoToneMapping,
   OctahedronGeometry,
   PerspectiveCamera,
@@ -38,17 +29,26 @@ import {
   SRGBColorSpace,
   Scene,
   ShaderMaterial,
-  Shape,
   SphereGeometry,
   Texture,
   Vector3,
   WebGLRenderer,
-  type ExtrudeGeometryOptions,
   type Material,
   type Object3D
 } from 'three';
 import type { AirframeKind, ScenarioRuntimeMeta } from '../scenarios/scenarioCatalog.js';
 import type { TacticalTargetScreen } from '../tactical/MissionDirector.js';
+import {
+  createAfterburnerPlumeMaterial,
+  createAirframePanelTexture,
+  createFighterRig,
+  createMergedMissileGeometry,
+  createMilitaryAirframeMaterial,
+  mergeStaticGeometries,
+  type AfterburnerPlumeUniforms,
+  type FighterRig,
+  type StaticGeoPart
+} from './airframeBuilder.js';
 import {
   MAX_TELEMETRY_TARGETS,
   MAX_TELEMETRY_VEHICLES,
@@ -90,8 +90,6 @@ import {
   TF_VEHICLES_OFFSET,
   V_FLAG_BURNING,
   V_FLAG_MOUNTED,
-  V_OFF_FIN_E,
-  V_OFF_FIN_R,
   V_OFF_FLAGS,
   V_OFF_POS_D,
   V_OFF_POS_E,
@@ -114,6 +112,14 @@ export interface RenderQualityProfile {
   readonly terrainGridOpacity: number;
 }
 
+export interface SceneRenderInfo {
+  readonly calls: number;
+  readonly triangles: number;
+  readonly geometries: number;
+  readonly textures: number;
+  readonly drsScale: number;
+}
+
 export function resolveQualityProfile(
   tier: RenderQualityTier,
   isMobile: boolean
@@ -131,7 +137,7 @@ export function resolveQualityProfile(
     return {
       tier: 'standard',
       maxPixelRatio: 1.15,
-      cloudCount: 10,
+      cloudCount: 8,
       enableWingtipTrails: true,
       terrainGridOpacity: 0.18
     };
@@ -139,7 +145,7 @@ export function resolveQualityProfile(
   return {
     tier: 'standard',
     maxPixelRatio: 1.4,
-    cloudCount: 18,
+    cloudCount: 12,
     enableWingtipTrails: true,
     terrainGridOpacity: 0.2
   };
@@ -170,27 +176,26 @@ export function computeAdaptiveRenderScale(
   return currentScale;
 }
 
-interface NozzleRig {
-  readonly pivot: Group;
-  readonly outerFlame: Mesh;
-  readonly innerCore: Mesh;
-  readonly machRings: Mesh[];
-  readonly cantRollRad: number;
-}
-
-interface FighterRig {
-  readonly root: Group;
-  readonly kind: AirframeKind;
-  readonly fuselageMat: MeshLambertMaterial;
-  readonly leftElevator: Group;
-  readonly rightElevator: Group;
-  readonly leftAileron: Group;
-  readonly rightAileron: Group;
-  readonly rudders: Group[];
-  readonly nozzles: NozzleRig[];
-  readonly gearGroup: Group;
-  readonly hardpointAnchors: Vector3[];
-  readonly wingtipAnchors: readonly [Vector3, Vector3];
+/**
+ * 座舱大迎角（>18°）与高过载（>5.5G）微幅气动抖振偏移纯计算（确定性高频低幅颤振，零堆分配）
+ */
+export function computeCockpitBuffetOffset(
+  alphaDeg: number,
+  nzG: number,
+  simTimeSec: number,
+  out: { x: number; y: number }
+): { x: number; y: number } {
+  const alphaExcess = Math.max(0, Math.abs(alphaDeg) - 18) / 28;
+  const gExcess = Math.max(0, Math.abs(nzG) - 5.5) / 4.5;
+  const amp = Math.min(1, alphaExcess + gExcess * 0.65) * 0.016;
+  if (amp <= 1e-5) {
+    out.x = 0;
+    out.y = 0;
+    return out;
+  }
+  out.x = (Math.sin(simTimeSec * 47.0) * 0.65 + Math.cos(simTimeSec * 83.0) * 0.35) * amp;
+  out.y = (Math.cos(simTimeSec * 59.0) * 0.6 + Math.sin(simTimeSec * 97.0) * 0.4) * amp;
+  return out;
 }
 
 /**
@@ -217,12 +222,13 @@ export interface AnchoredTrail {
   partialUploadCount: number;
 }
 
-interface VehicleRig {
-  readonly root: Group;
-  readonly flameOuter: Mesh;
-  readonly flameCore: Mesh;
-  readonly fins: Group[];
+interface VehicleSlot {
+  readonly pos: Vector3;
+  readonly quat: Quaternion;
+  readonly flameMesh: Mesh;
+  readonly flameUniforms: AfterburnerPlumeUniforms;
   readonly trail: AnchoredTrail;
+  visible: boolean;
 }
 
 interface SkyDomeRig {
@@ -236,15 +242,27 @@ interface SkyDomeRig {
   };
 }
 
+interface TerrainRig {
+  readonly mesh: Mesh;
+  readonly uniforms: {
+    uMap: { value: Texture | null };
+    uHasMap: { value: number };
+    uHorizonColor: { value: Color };
+    uSunDir: { value: Vector3 };
+    uFogDensity: { value: number };
+    uGridOpacity: { value: number };
+    uTileOrigin: { value: Vector3 };
+  };
+}
+
 const FIGHTER_TRAIL_POINTS = 200;
 const WINGTIP_TRAIL_POINTS = 72;
 const VEHICLE_TRAIL_POINTS = 150;
-const GRID_TILE_M = 500;
-const TERRAIN_TILE_M = 750;
+const TERRAIN_TILE_M = 800;
 const CLOUD_WRAP_M = 16000;
-const MAX_CLOUD_INSTANCES = 18;
+const MAX_CLOUD_INSTANCES = 12;
 const TRAIL_REANCHOR_DIST_M = 16000;
-const SUN_DIR_WORLD = new Vector3(0.56, 0.68, 0.47).normalize();
+const SUN_DIR_WORLD = new Vector3(0.58, 0.56, 0.59).normalize();
 
 const TEXTURE_SLOTS = [
   'map',
@@ -282,6 +300,16 @@ export function disposeObjectTree(
           const tex = rec[TEXTURE_SLOTS[s]!];
           if (tex && typeof (tex as Texture).dispose === 'function') {
             textures.add(tex as Texture);
+          }
+        }
+        // 同时清理自定义 ShaderMaterial uniforms 中引用的纹理
+        const uniforms = (mat as ShaderMaterial).uniforms;
+        if (uniforms && typeof uniforms === 'object') {
+          for (const key in uniforms) {
+            const val = uniforms[key]?.value;
+            if (val && typeof (val as Texture).dispose === 'function' && (val as Texture).isTexture) {
+              textures.add(val as Texture);
+            }
           }
         }
       }
@@ -323,101 +351,39 @@ function makeCanvas(w: number, h: number): [HTMLCanvasElement, CanvasRenderingCo
   return [c, ctx];
 }
 
-function createAirframeSkinTexture(kind: AirframeKind): CanvasTexture | null {
-  const pair = makeCanvas(128, 128);
-  if (!pair) return null;
-  const [canvas, ctx] = pair;
-
-  if (kind === 'f16') {
-    const grad = ctx.createLinearGradient(0, 0, 128, 128);
-    grad.addColorStop(0, '#6e7c89');
-    grad.addColorStop(0.5, '#7e8c99');
-    grad.addColorStop(1, '#5e6c78');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 128, 128);
-    ctx.fillStyle = 'rgba(54, 66, 78, 0.35)';
-    ctx.fillRect(0, 0, 128, 36);
-    ctx.fillRect(48, 64, 80, 24);
-  } else if (kind === 'fa18_harv') {
-    ctx.fillStyle = '#cfd8e0';
-    ctx.fillRect(0, 0, 128, 128);
-    ctx.fillStyle = 'rgba(34, 78, 134, 0.24)';
-    ctx.fillRect(0, 54, 128, 18);
-    ctx.fillStyle = 'rgba(186, 56, 48, 0.24)';
-    ctx.fillRect(0, 72, 128, 5);
-  } else {
-    ctx.fillStyle = '#62798c';
-    ctx.fillRect(0, 0, 128, 128);
-    ctx.fillStyle = '#7e97aa';
-    ctx.beginPath();
-    ctx.moveTo(0, 12);
-    ctx.lineTo(59, 0);
-    ctx.lineTo(78, 47);
-    ctx.lineTo(21, 69);
-    ctx.closePath();
-    ctx.fill();
-    ctx.fillStyle = '#475b6d';
-    ctx.beginPath();
-    ctx.moveTo(66, 56);
-    ctx.lineTo(128, 39);
-    ctx.lineTo(128, 102);
-    ctx.lineTo(56, 116);
-    ctx.closePath();
-    ctx.fill();
-  }
-
-  ctx.strokeStyle = 'rgba(20, 28, 36, 0.34)';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  for (let p = 16; p < 128; p += 16) {
-    ctx.moveTo(p + 0.5, 0);
-    ctx.lineTo(p + 0.5, 128);
-    ctx.moveTo(0, p + 0.5);
-    ctx.lineTo(128, p + 0.5);
-  }
-  ctx.stroke();
-
-  const tex = new CanvasTexture(canvas);
-  tex.colorSpace = SRGBColorSpace;
-  tex.wrapS = RepeatWrapping;
-  tex.wrapT = RepeatWrapping;
-  tex.repeat.set(2, 2);
-  tex.needsUpdate = true;
-  return tex;
-}
-
 /**
- * 预烘焙日光辐照度的战术地形纹理（配合 MeshBasicMaterial 实现地表零片元光照 ALU）
+ * 军工低饱和写实地形纹理（高加索/内华达冷冽战区色调：干地、暗绿林带、土路脉络与起伏微影）
  */
 function createTerrainTexture(): CanvasTexture | null {
   const pair = makeCanvas(256, 256);
   if (!pair) return null;
   const [canvas, ctx] = pair;
 
-  ctx.fillStyle = '#4e5f52';
+  ctx.fillStyle = '#47534a';
   ctx.fillRect(0, 0, 256, 256);
 
-  const palette = ['#546657', '#5d6c5a', '#46564d', '#66725e', '#4f605a', '#636857'];
+  const palette = ['#4d594e', '#565d4f', '#3d4945', '#5f6353', '#43514b', '#52574b', '#384440'];
   let seed = 918273;
-  for (let i = 0; i < 48; i++) {
+  for (let i = 0; i < 72; i++) {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     const x = seed % 256;
     const y = (seed >>> 8) % 256;
-    const w = 18 + ((seed >>> 16) % 48);
-    const h = 18 + ((seed >>> 21) % 48);
+    const w = 16 + ((seed >>> 16) % 58);
+    const h = 14 + ((seed >>> 21) % 52);
     ctx.fillStyle = palette[i % palette.length]!;
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.52;
     ctx.fillRect(x, y, w, h);
     if (x + w > 256) ctx.fillRect(x - 256, y, w, h);
     if (y + h > 256) ctx.fillRect(x, y - 256, w, h);
   }
 
-  ctx.globalAlpha = 0.24;
-  ctx.strokeStyle = '#8b8976';
+  // 柔和道路与田界脉络
+  ctx.globalAlpha = 0.22;
+  ctx.strokeStyle = '#7f7d6d';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let i = 0; i < 8; i++) {
-    const pos = i * 32 + 9;
+  for (let i = 0; i < 6; i++) {
+    const pos = i * 42 + 13;
     ctx.moveTo(0, pos);
     ctx.lineTo(256, pos);
     ctx.moveTo(pos, 0);
@@ -425,12 +391,13 @@ function createTerrainTexture(): CanvasTexture | null {
   }
   ctx.stroke();
 
+  // 细颗粒地形噪点与微阴影（增加低空俯视速度感）
   ctx.globalAlpha = 1;
-  for (let i = 0; i < 900; i++) {
+  for (let i = 0; i < 1400; i++) {
     seed = (seed * 1664525 + 1013904223) >>> 0;
     const x = seed % 256;
     const y = (seed >>> 9) % 256;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(22,30,24,0.16)' : 'rgba(205,216,196,0.11)';
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(18,24,20,0.22)' : 'rgba(196,204,186,0.12)';
     ctx.fillRect(x, y, 2, 2);
   }
 
@@ -439,77 +406,330 @@ function createTerrainTexture(): CanvasTexture | null {
   tex.minFilter = LinearMipmapNearestFilter;
   tex.wrapS = RepeatWrapping;
   tex.wrapT = RepeatWrapping;
-  tex.repeat.set(96, 96);
   tex.needsUpdate = true;
   return tex;
 }
 
-function createRunwayAsphaltTexture(): CanvasTexture | null {
-  const pair = makeCanvas(256, 256);
+/**
+ * 单 Pass 大气海天融合地形（合并地表 + 淡战术经纬网 = 1 Draw Call！）
+ * - 随视距与飞行高度平滑融入天空穹顶地平线色，彻底消除地平线死板硬切边；
+ * - 向阳方位叠加柔和 Mie 大气尘霾散射，营造 DCS 级纵深空气感。
+ */
+function createAtmosphericTerrain(sunDir: Vector3, horizonColor: Color, gridOpacity: number): TerrainRig {
+  const groundTex = createTerrainTexture();
+  // 20x20 细分平面：将距离雾、太阳 Mie 散射与宏观地貌明暗前移到顶点着色器，片元仅做 1 次纹理采样 + 融合
+  const geo = new PlaneGeometry(92000, 92000, 20, 20);
+  geo.rotateX(-Math.PI / 2);
+
+  const uniforms = {
+    uMap: { value: groundTex },
+    uHasMap: { value: groundTex ? 1.0 : 0.0 },
+    uHorizonColor: { value: horizonColor.clone() },
+    uSunDir: { value: sunDir.clone().normalize() },
+    uFogDensity: { value: 0.000048 },
+    uGridOpacity: { value: gridOpacity },
+    uTileOrigin: { value: new Vector3(0, 0, 0) }
+  };
+
+  const mat = new ShaderMaterial({
+    uniforms,
+    vertexShader: `
+      uniform vec3 uHorizonColor;
+      uniform vec3 uSunDir;
+      uniform float uFogDensity;
+      uniform float uGridOpacity;
+      uniform vec3 uTileOrigin;
+      varying vec2 vWorldXZ;
+      varying vec3 vHazeCol;
+      varying float vFogMix;
+      varying float vGridFade;
+      varying float vGridLineW;
+      varying float vMacroMod;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vec3 toVert = wp.xyz - cameraPosition;
+        float dist = length(toVert);
+        vec3 viewDir = toVert / max(dist, 0.001);
+
+        vec2 wxz = wp.xz + uTileOrigin.xz;
+        vWorldXZ = wxz;
+        vMacroMod = 0.92 + 0.12 * sin(wxz.x * 0.00042) * cos(wxz.y * 0.00038);
+
+        float sunAmt = max(dot(viewDir, uSunDir), 0.0);
+        float s2 = sunAmt * sunAmt;
+        vHazeCol = uHorizonColor + vec3(0.22, 0.17, 0.10) * (s2 * s2 * s2);
+
+        float fd = uFogDensity * dist;
+        float expFog = 1.0 - 1.0 / (1.0 + fd * (1.0 + 0.5 * fd));
+        float horizonBlend = smoothstep(26000.0, 44000.0, dist);
+        vFogMix = clamp(max(expFog, horizonBlend), 0.0, 1.0);
+
+        vGridFade = clamp(1.0 - dist * 0.000072, 0.0, 1.0) * uGridOpacity;
+        vGridLineW = clamp(dist * 0.0012, 1.2, 6.5);
+
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform float uHasMap;
+      varying vec2 vWorldXZ;
+      varying vec3 vHazeCol;
+      varying float vFogMix;
+      varying float vGridFade;
+      varying float vGridLineW;
+      varying float vMacroMod;
+
+      void main() {
+        vec3 col = vec3(0.30, 0.36, 0.32);
+        if (uHasMap > 0.5) {
+          col = texture2D(uMap, vWorldXZ * 0.00125).rgb * vMacroMod;
+        }
+
+        if (vGridFade > 0.015) {
+          vec2 g = abs(fract(vWorldXZ * 0.002 - 0.5) - 0.5) * 500.0;
+          float lineMask = 1.0 - smoothstep(0.0, vGridLineW, min(g.x, g.y));
+          col = mix(col, vec3(0.45, 0.56, 0.52), lineMask * vGridFade * 0.55);
+        }
+
+        col = mix(col, vHazeCol, vFogMix);
+        gl_FragColor = vec4(col, 1.0);
+        #include <colorspace_fragment>
+      }
+    `
+  });
+
+  const mesh = new Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  return { mesh, uniforms };
+}
+
+/**
+ * 预烘焙 512x1024 军用跑道高细节纹理（沥青磨损 + 接地区重胎痕 + 边线 + 斑马入口 + 瞄准点 + 中心虚线 + 36/18 编号 = 仅 1 DC！）
+ */
+function createBakedRunwayTexture(): CanvasTexture | null {
+  const pair = makeCanvas(512, 1024);
   if (!pair) return null;
   const [canvas, ctx] = pair;
 
-  const grad = ctx.createLinearGradient(0, 0, 256, 0);
-  grad.addColorStop(0, '#505860');
-  grad.addColorStop(0.08, '#3b424a');
-  grad.addColorStop(0.5, '#343a42');
-  grad.addColorStop(0.92, '#3b424a');
-  grad.addColorStop(1, '#505860');
+  // 跑道沥青底色与两侧肩带过渡
+  const grad = ctx.createLinearGradient(0, 0, 512, 0);
+  grad.addColorStop(0.0, '#4a5258');
+  grad.addColorStop(0.07, '#343b43');
+  grad.addColorStop(0.5, '#2d333b');
+  grad.addColorStop(0.93, '#343b43');
+  grad.addColorStop(1.0, '#4a5258');
   ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, 256, 256);
+  ctx.fillRect(0, 0, 512, 1024);
 
-  ctx.strokeStyle = 'rgba(18, 22, 26, 0.42)';
+  // 水泥板块伸缩缝
+  ctx.strokeStyle = 'rgba(14, 18, 22, 0.45)';
   ctx.lineWidth = 1;
   ctx.beginPath();
-  for (let y = 0; y < 256; y += 16) {
-    ctx.moveTo(0, y + 0.5);
-    ctx.lineTo(256, y + 0.5);
+  for (let y = 0; y < 1024; y += 32) {
+    ctx.moveTo(28, y + 0.5);
+    ctx.lineTo(484, y + 0.5);
   }
-  for (let x = 32; x < 256; x += 32) {
+  for (let x = 64; x < 512; x += 64) {
     ctx.moveTo(x + 0.5, 0);
-    ctx.lineTo(x + 0.5, 256);
+    ctx.lineTo(x + 0.5, 1024);
   }
   ctx.stroke();
 
+  // 接地区双侧起落架橡胶胎痕（两端最重，向中段柔和渐消）
   let seed = 314159;
-  for (let i = 0; i < 88; i++) {
+  for (let i = 0; i < 240; i++) {
     seed = (seed * 1664525 + 1013904223) >>> 0;
-    const lane = i % 2 === 0 ? 114 : 142;
-    const offset = (seed % 22) - 11;
-    const x = lane + offset;
-    const y = (seed >>> 8) % 256;
-    const h = 12 + ((seed >>> 16) % 36);
-    ctx.fillStyle = 'rgba(12, 14, 18, 0.22)';
-    ctx.fillRect(x, y, 2, h);
+    const lane = i % 2 === 0 ? 228 : 284;
+    const x = lane + ((seed % 34) - 17);
+    const endPick = (seed >>> 7) & 1;
+    const yOff = (seed >>> 9) % 240;
+    const y = endPick === 0 ? 740 + yOff : 40 + yOff;
+    const h = 24 + ((seed >>> 17) % 64);
+    ctx.fillStyle = 'rgba(10, 12, 16, 0.24)';
+    ctx.fillRect(x, y, 3, h);
   }
+
+  // 军用跑道高可见白标线
+  ctx.fillStyle = '#d5dde6';
+  // 左右连续边线
+  ctx.fillRect(34, 10, 8, 1004);
+  ctx.fillRect(470, 10, 8, 1004);
+
+  // 两端跑道入口斑马钢琴键
+  for (const baseY of [26, 948]) {
+    for (let k = -4; k <= 4; k++) {
+      if (k === 0) continue;
+      ctx.fillRect(256 + k * 42 - 11, baseY, 22, 50);
+    }
+  }
+
+  // 两端瞄准点粗白块（Touchdown Aiming Point）
+  for (const aimY of [168, 796]) {
+    ctx.fillRect(132, aimY, 44, 60);
+    ctx.fillRect(336, aimY, 44, 60);
+  }
+
+  // 中心虚线
+  for (let y = 110; y < 914; y += 54) {
+    ctx.fillRect(251, y, 10, 28);
+  }
+
+  // 南端 "36" 跑道编号
+  ctx.font = '700 42px ui-monospace, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#cfd8e2';
+  ctx.fillText('36', 256, 908);
+  ctx.fillText('18', 256, 116);
 
   const tex = new CanvasTexture(canvas);
   tex.colorSpace = SRGBColorSpace;
   tex.minFilter = LinearMipmapNearestFilter;
-  tex.wrapS = RepeatWrapping;
-  tex.wrapT = RepeatWrapping;
-  tex.repeat.set(1, 24);
+  tex.wrapS = ClampToEdgeWrapping;
+  tex.wrapT = ClampToEdgeWrapping;
   tex.needsUpdate = true;
   return tex;
 }
 
+/**
+ * 2 Draw Call 高细节军用基地跑道：
+ * - DC #1：预烘焙 512×1024 跑道主面（含全部标线/胎痕/编号）
+ * - DC #2：跑道两侧助航灯 + 军用掩体机堡 + 空管指挥塔台（全部合批为 1 个顶点色 Mesh！）
+ */
+function createRunwayGroup(): Group {
+  const group = new Group();
+  const runwayLen = 3200;
+  const runwayWidth = 58;
+
+  const runwayTex = createBakedRunwayTexture();
+  const asphaltGeo = new PlaneGeometry(runwayWidth, runwayLen);
+  asphaltGeo.rotateX(-Math.PI / 2);
+  const asphaltMat = new MeshBasicMaterial({
+    color: 0xd4dde5,
+    map: runwayTex ?? undefined,
+    fog: true
+  });
+  const asphalt = new Mesh(asphaltGeo, asphaltMat);
+  asphalt.position.set(0, 0.05, -runwayLen * 0.45);
+  group.add(asphalt);
+
+  // 合批助航灯 + 军用斜顶掩体机堡 + 指挥塔台为 1 个 Mesh
+  const propParts: StaticGeoPart[] = [];
+  const m = new Matrix4();
+  const lampCountSide = 20;
+  for (let i = 0; i < lampCountSide; i++) {
+    const z = 140 - i * 160;
+    const isEnd = i === 0 || i === lampCountSide - 1;
+    const col = isEnd ? 0x52ff98 : 0xffe49c;
+    for (const side of [-1, 1]) {
+      m.makeTranslation(side * (runwayWidth * 0.54), 0.3, z);
+      propParts.push({
+        geometry: new BoxGeometry(0.75, 0.52, 0.75),
+        matrix: m.clone(),
+        color: col,
+        metalness: 0.1
+      });
+    }
+  }
+
+  // 军用加固掩体机堡（HAS）与塔台
+  const hangars = [
+    { x: 102, z: -120, sx: 36, sy: 13, sz: 44 },
+    { x: 102, z: -210, sx: 36, sy: 13, sz: 44 },
+    { x: 102, z: -300, sx: 36, sy: 13, sz: 44 },
+    { x: -112, z: -560, sx: 42, sy: 12, sz: 34 },
+    { x: 108, z: -920, sx: 48, sy: 12, sz: 38 }
+  ];
+  for (const h of hangars) {
+    m.makeTranslation(h.x, h.sy * 0.5, h.z);
+    propParts.push({
+      geometry: new BoxGeometry(h.sx, h.sy, h.sz),
+      matrix: m.clone(),
+      color: 0x56606b,
+      metalness: 0.15
+    });
+    // 深色机库屋顶与机库大门暗槽
+    m.makeTranslation(h.x, h.sy + 0.6, h.z);
+    propParts.push({
+      geometry: new BoxGeometry(h.sx * 1.03, 1.2, h.sz * 1.02),
+      matrix: m.clone(),
+      color: 0x3b444e,
+      metalness: 0.25
+    });
+    m.makeTranslation(h.x - Math.sign(h.x) * (h.sx * 0.505), h.sy * 0.36, h.z);
+    propParts.push({
+      geometry: new BoxGeometry(0.4, h.sy * 0.72, h.sz * 0.62),
+      matrix: m.clone(),
+      color: 0x1b2128,
+      metalness: 0.1
+    });
+  }
+
+  // 塔台底座 + 反光玻璃指挥层
+  m.makeTranslation(84, 13, -430);
+  propParts.push({
+    geometry: new BoxGeometry(11, 26, 11),
+    matrix: m.clone(),
+    color: 0x626e7a,
+    metalness: 0.2
+  });
+  m.makeTranslation(84, 28, -430);
+  propParts.push({
+    geometry: new BoxGeometry(15, 5, 15),
+    matrix: m.clone(),
+    color: 0x26445c,
+    metalness: 0.72
+  });
+  m.makeTranslation(84, 31.2, -430);
+  propParts.push({
+    geometry: new BoxGeometry(16.5, 1.4, 16.5),
+    matrix: m.clone(),
+    color: 0x3a434d,
+    metalness: 0.3
+  });
+
+  const mergedPropsGeo = mergeStaticGeometries(propParts, true);
+  // 拷贝 aColorMetal.rgb 到标准 vertexColors(color) 属性供 MeshBasicMaterial 零光照极速绘制
+  const cmAttr = mergedPropsGeo.getAttribute('aColorMetal');
+  const vCols = new Float32Array(cmAttr.count * 3);
+  for (let i = 0; i < cmAttr.count; i++) {
+    vCols[i * 3] = cmAttr.getX(i);
+    vCols[i * 3 + 1] = cmAttr.getY(i);
+    vCols[i * 3 + 2] = cmAttr.getZ(i);
+  }
+  mergedPropsGeo.setAttribute('color', new BufferAttribute(vCols, 3));
+  const propsMesh = new Mesh(
+    mergedPropsGeo,
+    new MeshBasicMaterial({ vertexColors: true, fog: true })
+  );
+  group.add(propsMesh);
+
+  return group;
+}
+
+/**
+ * 128x128 向阳立体体积云纹理（冷白亮顶 + 柔和蓝灰暗底，消除单调灰白块感）
+ */
 function createCloudPuffTexture(): CanvasTexture | null {
-  const pair = makeCanvas(64, 64);
+  const pair = makeCanvas(128, 128);
   if (!pair) return null;
   const [canvas, ctx] = pair;
 
-  ctx.clearRect(0, 0, 64, 64);
+  ctx.clearRect(0, 0, 128, 128);
   const puffs = [
-    { x: 32, y: 32, r: 22, a: 0.52 },
-    { x: 21, y: 34, r: 17, a: 0.4 },
-    { x: 44, y: 33, r: 18, a: 0.42 },
-    { x: 29, y: 24, r: 16, a: 0.44 }
+    { x: 64, y: 74, r: 40, top: [204, 218, 232], a: 0.36 },
+    { x: 44, y: 68, r: 34, top: [224, 234, 244], a: 0.44 },
+    { x: 86, y: 66, r: 35, top: [226, 236, 246], a: 0.45 },
+    { x: 62, y: 50, r: 36, top: [248, 251, 255], a: 0.58 },
+    { x: 48, y: 54, r: 28, top: [245, 249, 254], a: 0.48 },
+    { x: 78, y: 52, r: 28, top: [250, 252, 255], a: 0.5 }
   ];
   for (const p of puffs) {
-    const g = ctx.createRadialGradient(p.x, p.y, 2, p.x, p.y, p.r);
-    g.addColorStop(0, `rgba(242, 247, 252, ${p.a})`);
-    g.addColorStop(0.55, `rgba(218, 229, 240, ${(p.a * 0.52).toFixed(3)})`);
-    g.addColorStop(1, 'rgba(200, 215, 232, 0)');
+    const g = ctx.createRadialGradient(p.x, p.y - p.r * 0.18, 4, p.x, p.y, p.r);
+    g.addColorStop(0, `rgba(${p.top[0]}, ${p.top[1]}, ${p.top[2]}, ${p.a})`);
+    g.addColorStop(0.55, `rgba(210, 224, 238, ${(p.a * 0.48).toFixed(3)})`);
+    g.addColorStop(1, 'rgba(186, 206, 226, 0)');
     ctx.fillStyle = g;
     ctx.beginPath();
     ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
@@ -525,15 +745,16 @@ function createCloudPuffTexture(): CanvasTexture | null {
 }
 
 /**
- * Early-Z 深度后置瑞利天空穹顶（gl_Position = pos.xyww + LessEqualDepth + renderOrder=100）：
- * 仅对未被地表/战机遮挡的天空像素执行片元着色，直接省掉约 45-55% 天空填充开销。
+ * Early-Z 深度后置片元级瑞利 + Mie 太阳眩光天空穹顶（renderOrder=100 + LessEqualDepth）：
+ * - 仅对未被地表/战机遮挡的天空像素执行片元着色，保留 Early-Z 零浪费优势；
+ * - 片元级精确计算瑞利天顶梯度、地平线暖冷散射过渡与锐利太阳日盘/Mie 辉光，彻底告别低面数顶点插值条带。
  */
 function createSkyDome(): SkyDomeRig {
   const uniforms = {
-    uZenithColor: { value: new Color(0x163b6e) },
-    uMidColor: { value: new Color(0x4f89c4) },
-    uHorizonColor: { value: new Color(0xc7d7e2) },
-    uGroundColor: { value: new Color(0x5d6b66) },
+    uZenithColor: { value: new Color(0x0f2f5e) },
+    uMidColor: { value: new Color(0x467db8) },
+    uHorizonColor: { value: new Color(0xc2d5e3) },
+    uGroundColor: { value: new Color(0x5b6a69) },
     uSunDir: { value: SUN_DIR_WORLD.clone() }
   };
 
@@ -550,40 +771,54 @@ function createSkyDome(): SkyDomeRig {
       uniform vec3 uHorizonColor;
       uniform vec3 uGroundColor;
       uniform vec3 uSunDir;
-      varying vec3 vColor;
+      varying vec3 vSkyBase;
+      varying vec3 vDir;
       void main() {
         vec3 d = normalize(position);
+        vDir = d;
         float h = d.y;
         vec3 col;
         if (h >= 0.0) {
-          float lowMix = pow(clamp(h * 2.2, 0.0, 1.0), 0.62);
-          float highMix = pow(clamp((h - 0.14) / 0.86, 0.0, 1.0), 0.78);
+          float lowMix = pow(clamp(h * 2.4, 0.0, 1.0), 0.56);
+          float highMix = pow(clamp((h - 0.12) / 0.88, 0.0, 1.0), 0.75);
           col = mix(uHorizonColor, uMidColor, lowMix);
           col = mix(col, uZenithColor, highMix);
-          float sunDot = max(dot(d, normalize(uSunDir)), 0.0);
+          float sunDot = max(dot(d, uSunDir), 0.0);
           float s2 = sunDot * sunDot;
-          float s4 = s2 * s2;
-          float s16 = s4 * s4 * s4 * s4;
-          col += vec3(1.0, 0.93, 0.80) * s16 * 0.28;
-          col += vec3(1.0, 0.98, 0.90) * (s16 * s16 * s16) * 0.48;
+          float horizonBand = 1.0 / (1.0 + h * 9.0);
+          col += vec3(0.20, 0.16, 0.10) * (s2 * s2 * sunDot) * (0.35 + 0.65 * horizonBand);
         } else {
-          float gMix = pow(clamp(-h * 4.5, 0.0, 1.0), 0.7);
+          float gMix = pow(clamp(-h * 5.0, 0.0, 1.0), 0.68);
           col = mix(uHorizonColor, uGroundColor, gMix);
         }
-        vColor = col;
+        vSkyBase = col;
         vec4 clip = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
         gl_Position = clip.xyww;
       }
     `,
     fragmentShader: `
-      varying vec3 vColor;
+      uniform vec3 uSunDir;
+      varying vec3 vSkyBase;
+      varying vec3 vDir;
+
       void main() {
-        gl_FragColor = vec4(vColor, 1.0);
+        vec3 col = vSkyBase;
+        if (vDir.y > -0.02) {
+          float sunDot = max(dot(normalize(vDir), uSunDir), 0.0);
+          float s2 = sunDot * sunDot;
+          float s4 = s2 * s2;
+          float s16 = s4 * s4 * s4 * s4;
+          col += vec3(1.0, 0.92, 0.78) * s16 * 0.34;
+          float sunDisc = smoothstep(0.9982, 0.9994, sunDot);
+          col += vec3(1.0, 0.98, 0.92) * sunDisc * 1.15;
+        }
+        gl_FragColor = vec4(col, 1.0);
+        #include <colorspace_fragment>
       }
     `
   });
 
-  const mesh = new Mesh(new SphereGeometry(1000, 16, 10), mat);
+  const mesh = new Mesh(new SphereGeometry(1000, 24, 14), mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = 100;
   return { mesh, uniforms };
@@ -594,11 +829,11 @@ function createCloudDeck(): InstancedMesh {
   const geo = new PlaneGeometry(1, 1);
   geo.rotateX(-Math.PI / 2);
   const mat = new MeshBasicMaterial({
-    color: 0xeaf1f7,
+    color: 0xeef4fa,
     map: cloudTex ?? undefined,
     transparent: true,
-    opacity: 0.66,
-    alphaTest: 0.08,
+    opacity: 0.72,
+    alphaTest: 0.05,
     depthWrite: false,
     side: DoubleSide,
     fog: true
@@ -619,10 +854,10 @@ function createCloudDeck(): InstancedMesh {
     const fz = (seed % 1000) / 1000 - 0.5;
     seed = (seed * 1664525 + 1013904223) >>> 0;
     const fy = (seed % 1000) / 1000;
-    const size = 480 + ((seed >>> 12) % 480);
-    const aspect = 0.68 + ((seed >>> 20) % 52) / 100;
+    const size = 560 + ((seed >>> 12) % 580);
+    const aspect = 0.66 + ((seed >>> 20) % 52) / 100;
 
-    pos.set(fx * CLOUD_WRAP_M, 1300 + fy * 1100, fz * CLOUD_WRAP_M);
+    pos.set(fx * CLOUD_WRAP_M, 1350 + fy * 1250, fz * CLOUD_WRAP_M);
     quat.setFromAxisAngle(up, ((seed >>> 6) % 360) * (Math.PI / 180));
     scl.set(size, 1, size * aspect);
     m.compose(pos, quat, scl);
@@ -733,7 +968,6 @@ export function appendAndSyncAnchoredTrail(
       } else {
         const writeIdx = trail.drawStart + trail.count;
         if (writeIdx >= trail.capacity * 2) {
-          // 每累计 capacity 次推进才整体左移压缩一次
           arr.copyWithin(0, (trail.drawStart + 1) * 3, writeIdx * 3);
           const dst = (trail.capacity - 1) * 3;
           arr[dst] = vx;
@@ -746,7 +980,6 @@ export function appendAndSyncAnchoredTrail(
           trail.fullUploadCount++;
           trail.line.geometry.setDrawRange(0, trail.count);
         } else {
-          // O(1) 滑动窗口：只写入并上传 1 个新顶点（12 字节）
           const dst = writeIdx * 3;
           arr[dst] = vx;
           arr[dst + 1] = vy;
@@ -810,573 +1043,35 @@ export function appendAndSyncAnchoredTrail(
   );
 }
 
-// ==================== 三机型轻量化军工模型（Lambert 哑光漆面 + Phong 镀膜座舱/金属喷口） ====================
-
-function createFighterRig(kind: AirframeKind, cachedSkinTex: CanvasTexture | null): FighterRig {
-  const root = new Group();
-
-  const fuselageColor =
-    kind === 'f16' ? 0xb4bfc9 : kind === 'fa18_harv' ? 0xe5ebf1 : 0xa9bccb;
-  const radomeColor =
-    kind === 'f16' ? 0x3a434c : kind === 'fa18_harv' ? 0x2c3846 : 0x343f49;
-  const trimColor =
-    kind === 'fa18_harv' ? 0x1d4f8a : kind === 'su35' ? 0x4b6276 : 0x4f5c69;
-  const stripeColor =
-    kind === 'fa18_harv' ? 0xc23c34 : kind === 'su35' ? 0x7c97ac : 0x62707e;
-
-  const fuselageMat = new MeshLambertMaterial({
-    color: fuselageColor,
-    map: cachedSkinTex ?? undefined
-  });
-  const radomeMat = new MeshLambertMaterial({ color: radomeColor });
-  const trimMat = new MeshLambertMaterial({ color: trimColor });
-  const stripeMat = new MeshLambertMaterial({ color: stripeColor });
-  const canopyMat =
-    kind === 'f16'
-      ? new MeshPhongMaterial({
-          color: 0x866c2b,
-          emissive: 0x1d1607,
-          specular: 0xffe49e,
-          shininess: 110,
-          transparent: true,
-          opacity: 0.9
-        })
-      : new MeshPhongMaterial({
-          color: 0x1a2d3d,
-          emissive: 0x07131e,
-          specular: 0x9bd6ff,
-          shininess: 96,
-          transparent: true,
-          opacity: 0.88
-        });
-  const nozzleMetalMat = new MeshPhongMaterial({
-    color: 0x303740,
-    specular: 0x8aa0b4,
-    shininess: 72
-  });
-  const nozzleInnerMat = new MeshBasicMaterial({
-    color: 0x442212,
-    side: DoubleSide
-  });
-  const intakeDarkMat = new MeshBasicMaterial({ color: 0x13171d });
-  const controlSurfMat = new MeshLambertMaterial({
-    color: kind === 'fa18_harv' ? 0xd2dce5 : 0x7d8c9a
-  });
-
-  const scale = kind === 'su35' ? 1.32 : kind === 'fa18_harv' ? 1.12 : 1.0;
-
-  const bodyGeo = new CylinderGeometry(0.56 * scale, 0.72 * scale, 9.2 * scale, 12);
-  bodyGeo.rotateX(Math.PI / 2);
-  const bodyMesh = new Mesh(bodyGeo, fuselageMat);
-  bodyMesh.position.set(0, 0, 0.3 * scale);
-  root.add(bodyMesh);
-
-  const spineGeo = new BoxGeometry(0.42 * scale, 0.36 * scale, 5.4 * scale);
-  const spineMesh = new Mesh(spineGeo, trimMat);
-  spineMesh.position.set(0, 0.48 * scale, 1.35 * scale);
-  root.add(spineMesh);
-
-  const noseGeo = new ConeGeometry(0.56 * scale, 3.65 * scale, 12);
-  noseGeo.rotateX(-Math.PI / 2);
-  const noseMesh = new Mesh(noseGeo, radomeMat);
-  noseMesh.position.set(0, -0.03 * scale, -6.12 * scale);
-  root.add(noseMesh);
-
-  const pitotGeo = new CylinderGeometry(0.02 * scale, 0.035 * scale, 0.9 * scale, 5);
-  pitotGeo.rotateX(Math.PI / 2);
-  const pitotMesh = new Mesh(pitotGeo, nozzleMetalMat);
-  pitotMesh.position.set(0, -0.03 * scale, -8.35 * scale);
-  root.add(pitotMesh);
-
-  const canopyGeo = new CapsuleGeometry(0.42 * scale, 1.95 * scale, 5, 10);
-  canopyGeo.rotateX(Math.PI / 2);
-  const canopy = new Mesh(canopyGeo, canopyMat);
-  canopy.position.set(0, 0.54 * scale, -2.48 * scale);
-  root.add(canopy);
-
-  const canopyFrameGeo = new BoxGeometry(0.86 * scale, 0.14 * scale, 2.55 * scale);
-  const canopyFrame = new Mesh(canopyFrameGeo, radomeMat);
-  canopyFrame.position.set(0, 0.36 * scale, -2.45 * scale);
-  root.add(canopyFrame);
-
-  const intakeGeo = new BoxGeometry(1.12 * scale, 0.52 * scale, 2.5 * scale);
-  const intake = new Mesh(intakeGeo, trimMat);
-  intake.position.set(0, -0.56 * scale, -1.55 * scale);
-  root.add(intake);
-
-  const intakeHoleGeo = new BoxGeometry(0.94 * scale, 0.38 * scale, 0.15 * scale);
-  const intakeHole = new Mesh(intakeHoleGeo, intakeDarkMat);
-  intakeHole.position.set(0, -0.56 * scale, -2.76 * scale);
-  root.add(intakeHole);
-
-  const wingSpan = kind === 'su35' ? 14.7 : kind === 'fa18_harv' ? 11.4 : 9.2;
-  const halfSpan = wingSpan * 0.5;
-  const wingShape = new Shape();
-  wingShape.moveTo(0.55 * scale, -2.1 * scale);
-  wingShape.lineTo(halfSpan, 1.2 * scale);
-  wingShape.lineTo(halfSpan, 2.15 * scale);
-  wingShape.lineTo(0.55 * scale, 2.35 * scale);
-  wingShape.closePath();
-
-  const extrudeOpts: ExtrudeGeometryOptions = { depth: 0.14 * scale, bevelEnabled: false };
-  const rightWingGeo = new ExtrudeGeometry(wingShape, extrudeOpts);
-  rightWingGeo.rotateX(Math.PI / 2);
-  const rightWing = new Mesh(rightWingGeo, fuselageMat);
-  rightWing.position.set(0, 0.04 * scale, 0);
-  root.add(rightWing);
-
-  const leftWing = rightWing.clone();
-  leftWing.scale.x = -1;
-  root.add(leftWing);
-
-  const railGeo = new BoxGeometry(0.11 * scale, 0.08 * scale, 1.85 * scale);
-  for (const side of [-1, 1]) {
-    const rail = new Mesh(railGeo, radomeMat);
-    rail.position.set(side * (halfSpan + 0.05 * scale), 0.0, 1.55 * scale);
-    root.add(rail);
-  }
-
-  const lerxGeo = new BoxGeometry(1.92 * scale, 0.08 * scale, 3.1 * scale);
-  const lerx = new Mesh(lerxGeo, stripeMat);
-  lerx.position.set(0, 0.08 * scale, -2.28 * scale);
-  root.add(lerx);
-
-  const ailWidth = halfSpan * 0.42;
-  const ailGeo = new BoxGeometry(ailWidth, 0.09 * scale, 0.52 * scale);
-  ailGeo.translate(0, 0, 0.26 * scale);
-
-  const rightAileron = new Group();
-  rightAileron.position.set(halfSpan * 0.62, 0.0, 2.05 * scale);
-  rightAileron.add(new Mesh(ailGeo, controlSurfMat));
-  root.add(rightAileron);
-
-  const leftAileron = new Group();
-  leftAileron.position.set(-halfSpan * 0.62, 0.0, 2.05 * scale);
-  leftAileron.add(new Mesh(ailGeo, controlSurfMat));
-  root.add(leftAileron);
-
-  const tailSpan = 2.4 * scale;
-  const tailGeo = new BoxGeometry(tailSpan, 0.1 * scale, 1.35 * scale);
-  tailGeo.translate(tailSpan * 0.5, 0, 0.35 * scale);
-
-  const rightElevator = new Group();
-  rightElevator.position.set(0.65 * scale, -0.06 * scale, 4.1 * scale);
-  rightElevator.add(new Mesh(tailGeo, controlSurfMat));
-  root.add(rightElevator);
-
-  const leftTailGeo = new BoxGeometry(tailSpan, 0.1 * scale, 1.35 * scale);
-  leftTailGeo.translate(-tailSpan * 0.5, 0, 0.35 * scale);
-  const leftElevator = new Group();
-  leftElevator.position.set(-0.65 * scale, -0.06 * scale, 4.1 * scale);
-  leftElevator.add(new Mesh(leftTailGeo, controlSurfMat));
-  root.add(leftElevator);
-
-  const rudders: Group[] = [];
-  const finPositions =
-    kind === 'f16'
-      ? [{ x: 0, tiltZ: 0 }]
-      : kind === 'fa18_harv'
-        ? [
-            { x: -1.05 * scale, tiltZ: 0.34 },
-            { x: 1.05 * scale, tiltZ: -0.34 }
-          ]
-        : [
-            { x: -1.45 * scale, tiltZ: 0.08 },
-            { x: 1.45 * scale, tiltZ: -0.08 }
-          ];
-
-  const finGeo = new BoxGeometry(0.11 * scale, 2.38 * scale, 1.68 * scale);
-  const finTipGeo = new BoxGeometry(0.12 * scale, 0.24 * scale, 1.45 * scale);
-  const rudderGeo = new BoxGeometry(0.09 * scale, 2.1 * scale, 0.55 * scale);
-  rudderGeo.translate(0, 0, 0.275 * scale);
-
-  for (const fp of finPositions) {
-    const finGroup = new Group();
-    finGroup.position.set(fp.x, 0.35 * scale, 3.8 * scale);
-    finGroup.rotation.z = fp.tiltZ;
-
-    const finMesh = new Mesh(finGeo, trimMat);
-    finMesh.position.set(0, 1.15 * scale, 0);
-    finGroup.add(finMesh);
-
-    const finTip = new Mesh(finTipGeo, stripeMat);
-    finTip.position.set(0, 2.24 * scale, 0.08 * scale);
-    finGroup.add(finTip);
-
-    const rudderPivot = new Group();
-    rudderPivot.position.set(0, 1.15 * scale, 0.82 * scale);
-    rudderPivot.add(new Mesh(rudderGeo, controlSurfMat));
-    finGroup.add(rudderPivot);
-    rudders.push(rudderPivot);
-
-    root.add(finGroup);
-  }
-
-  const nozzles: NozzleRig[] = [];
-  const nozzleDefs =
-    kind === 'f16'
-      ? [{ x: 0, y: -0.04, z: 4.9 * scale, cantRoll: 0 }]
-      : kind === 'fa18_harv'
-        ? [
-            { x: -0.68, y: -0.05, z: 5.1 * scale, cantRoll: 0 },
-            { x: 0.68, y: -0.05, z: 5.1 * scale, cantRoll: 0 }
-          ]
-        : [
-            { x: -1.15, y: -0.08, z: 5.6 * scale, cantRoll: (32 * Math.PI) / 180 },
-            { x: 1.15, y: -0.08, z: 5.6 * scale, cantRoll: (-32 * Math.PI) / 180 }
-          ];
-
-  const nozzleGeo = new CylinderGeometry(0.42 * scale, 0.56 * scale, 1.15 * scale, 12, 1, false);
-  nozzleGeo.rotateX(Math.PI / 2);
-  nozzleGeo.translate(0, 0, 0.52 * scale);
-  const innerCupGeo = new CylinderGeometry(0.36 * scale, 0.36 * scale, 0.25 * scale, 10, 1, true);
-  innerCupGeo.rotateX(Math.PI / 2);
-  innerCupGeo.translate(0, 0, 0.96 * scale);
-
-  const outerFlameGeo = new ConeGeometry(0.38 * scale, 3.8 * scale, 10, 1, true);
-  outerFlameGeo.rotateX(Math.PI / 2);
-  outerFlameGeo.translate(0, 0, 2.85 * scale);
-
-  const innerCoreGeo = new ConeGeometry(0.22 * scale, 2.4 * scale, 8, 1, true);
-  innerCoreGeo.rotateX(Math.PI / 2);
-  innerCoreGeo.translate(0, 0, 2.15 * scale);
-
-  const machRingGeo = new ConeGeometry(0.24 * scale, 0.52 * scale, 8, 1, true);
-  machRingGeo.rotateX(Math.PI / 2);
-
-  const paddleGeo = kind === 'fa18_harv' ? new BoxGeometry(0.32, 0.08, 0.58) : null;
-
-  for (const nd of nozzleDefs) {
-    const mount = new Group();
-    mount.position.set(nd.x, nd.y, nd.z);
-    mount.rotation.z = nd.cantRoll;
-    root.add(mount);
-
-    const pivot = new Group();
-    mount.add(pivot);
-
-    pivot.add(new Mesh(nozzleGeo, nozzleMetalMat));
-    pivot.add(new Mesh(innerCupGeo, nozzleInnerMat));
-
-    if (paddleGeo) {
-      for (let p = 0; p < 3; p++) {
-        const ang = (p * 2 * Math.PI) / 3;
-        const paddle = new Mesh(paddleGeo, stripeMat);
-        paddle.position.set(Math.sin(ang) * 0.56, Math.cos(ang) * 0.56, 1.05 * scale);
-        paddle.rotation.z = -ang;
-        pivot.add(paddle);
-      }
-    }
-
-    const outerFlame = new Mesh(
-      outerFlameGeo,
-      new MeshBasicMaterial({
-        color: 0xff8a2b,
-        transparent: true,
-        opacity: 0.72,
-        depthWrite: false,
-        blending: AdditiveBlending,
-        side: DoubleSide
-      })
-    );
-    pivot.add(outerFlame);
-
-    const innerCore = new Mesh(
-      innerCoreGeo,
-      new MeshBasicMaterial({
-        color: 0xfff3d4,
-        transparent: true,
-        opacity: 0.9,
-        depthWrite: false,
-        blending: AdditiveBlending,
-        side: DoubleSide
-      })
-    );
-    pivot.add(innerCore);
-
-    const machRings: Mesh[] = [];
-    for (let r = 0; r < 3; r++) {
-      const ring = new Mesh(
-        machRingGeo,
-        new MeshBasicMaterial({
-          color: r === 0 ? 0xf5fbff : 0x8fd2ff,
-          transparent: true,
-          opacity: 0.85 - r * 0.18,
-          depthWrite: false,
-          blending: AdditiveBlending,
-          side: DoubleSide
-        })
-      );
-      ring.position.set(0, 0, (1.65 + r * 0.95) * scale);
-      ring.visible = false;
-      pivot.add(ring);
-      machRings.push(ring);
-    }
-
-    nozzles.push({ pivot, outerFlame, innerCore, machRings, cantRollRad: nd.cantRoll });
-  }
-
-  const gearGroup = new Group();
-  const strutMat = new MeshLambertMaterial({ color: 0xb8c3ce });
-  const tireMat = new MeshLambertMaterial({ color: 0x181b20 });
-  const legLen = 1.55 * scale;
-  const legGeo = new CylinderGeometry(0.08, 0.08, legLen, 6);
-  const wheelGeo = new CylinderGeometry(0.28, 0.28, 0.2, 8);
-  wheelGeo.rotateZ(Math.PI / 2);
-
-  const strutDefs = [
-    { x: 0, z: -3.6 * scale },
-    { x: -1.25 * scale, z: 0.65 * scale },
-    { x: 1.25 * scale, z: 0.65 * scale }
-  ];
-  for (const s of strutDefs) {
-    const leg = new Mesh(legGeo, strutMat);
-    leg.position.set(s.x, -0.45 * scale - legLen * 0.5, s.z);
-    gearGroup.add(leg);
-
-    const wheel = new Mesh(wheelGeo, tireMat);
-    wheel.position.set(s.x, -0.45 * scale - legLen, s.z);
-    gearGroup.add(wheel);
-  }
-  root.add(gearGroup);
-
-  const hardpointAnchors =
-    kind === 'f16'
-      ? [new Vector3(-4.57, -0.05, 0.6), new Vector3(4.57, -0.05, 0.6)]
-      : kind === 'su35'
-        ? [new Vector3(-4.8, -0.35, 0.8), new Vector3(4.8, -0.35, 0.8)]
-        : [];
-
-  const wingtipAnchors: readonly [Vector3, Vector3] = [
-    new Vector3(-halfSpan, 0.04 * scale, 1.85 * scale),
-    new Vector3(halfSpan, 0.04 * scale, 1.85 * scale)
-  ];
-
-  return {
-    root,
-    kind,
-    fuselageMat,
-    leftElevator,
-    rightElevator,
-    leftAileron,
-    rightAileron,
-    rudders,
-    nozzles,
-    gearGroup,
-    hardpointAnchors,
-    wingtipAnchors
-  };
-}
-
-function createVehicleRig(scene: Scene, isMrGlide: boolean): VehicleRig {
-  const root = new Group();
-  const len = isMrGlide ? 3.5 : 2.85;
-  const rad = isMrGlide ? 0.11 : 0.085;
-
-  const bodyMat = new MeshLambertMaterial({ color: 0xdce4ec });
-  const noseMat = new MeshLambertMaterial({ color: isMrGlide ? 0x2d3945 : 0xc97b1c });
-  const finMat = new MeshLambertMaterial({ color: 0x323b45 });
-
-  const cyl = new CylinderGeometry(rad, rad, len, 8);
-  cyl.rotateX(Math.PI / 2);
-  root.add(new Mesh(cyl, bodyMat));
-
-  const nose = new ConeGeometry(rad, 0.55, 8);
-  nose.rotateX(-Math.PI / 2);
-  const noseMesh = new Mesh(nose, noseMat);
-  noseMesh.position.set(0, 0, -len * 0.5 - 0.27);
-  root.add(noseMesh);
-
-  const fins: Group[] = [];
-  const finGeo = new BoxGeometry(0.03, 0.34, 0.36);
-  for (let i = 0; i < 4; i++) {
-    const finHolder = new Group();
-    finHolder.position.set(0, 0, len * 0.44);
-    finHolder.rotation.z = (i * Math.PI) / 2 + Math.PI / 4;
-    const mesh = new Mesh(finGeo, finMat);
-    mesh.position.set(0, 0.2, 0);
-    finHolder.add(mesh);
-    root.add(finHolder);
-    fins.push(finHolder);
-  }
-
-  const outerGeo = new ConeGeometry(rad * 2.1, 3.1, 8, 1, true);
-  outerGeo.rotateX(Math.PI / 2);
-  outerGeo.translate(0, 0, len * 0.5 + 1.55);
-  const flameOuter = new Mesh(
-    outerGeo,
-    new MeshBasicMaterial({
-      color: 0xffa638,
-      transparent: true,
-      opacity: 0.85,
-      depthWrite: false,
-      blending: AdditiveBlending,
-      side: DoubleSide
-    })
+/**
+ * 1 Draw Call 合批战术目标标记（菱形信标 + 水平扫描环）
+ */
+function createMergedTargetMarker(): Mesh {
+  const ringGeo = new RingGeometry(15, 18.5, 16);
+  ringGeo.rotateX(Math.PI / 2);
+  const geo = mergeStaticGeometries(
+    [
+      { geometry: new OctahedronGeometry(10, 0), color: 0xe84855, metalness: 0.2 },
+      { geometry: ringGeo, color: 0xff6b7a, metalness: 0.2 }
+    ],
+    true
   );
-  flameOuter.visible = false;
-  root.add(flameOuter);
-
-  const coreGeo = new ConeGeometry(rad * 1.15, 1.9, 6, 1, true);
-  coreGeo.rotateX(Math.PI / 2);
-  coreGeo.translate(0, 0, len * 0.5 + 1.0);
-  const flameCore = new Mesh(
-    coreGeo,
-    new MeshBasicMaterial({
-      color: 0xfff8e6,
-      transparent: true,
-      opacity: 0.95,
-      depthWrite: false,
-      blending: AdditiveBlending,
-      side: DoubleSide
-    })
-  );
-  flameCore.visible = false;
-  root.add(flameCore);
-
-  scene.add(root);
-
-  const trail = createAnchoredTrail(
-    VEHICLE_TRAIL_POINTS,
-    isMrGlide ? 0xedf6ff : 0xfff3d8,
-    0.88
-  );
-  scene.add(trail.line);
-
-  return { root, flameOuter, flameCore, fins, trail };
-}
-
-function createRunwayGroup(): Group {
-  const group = new Group();
-  const runwayLen = 3200;
-  const runwayWidth = 54;
-  const asphaltTex = createRunwayAsphaltTexture();
-  const asphaltGeo = new PlaneGeometry(runwayWidth, runwayLen);
-  asphaltGeo.rotateX(-Math.PI / 2);
-  const asphaltMat = new MeshBasicMaterial({
-    color: 0xd0d8e0,
-    map: asphaltTex ?? undefined,
-    fog: true
-  });
-  const asphalt = new Mesh(asphaltGeo, asphaltMat);
-  asphalt.position.set(0, 0.04, -runwayLen * 0.45);
-  group.add(asphalt);
-
-  const markMat = new MeshBasicMaterial({ color: 0xd8dfe6 });
-  const unitPlane = new PlaneGeometry(1, 1);
-  unitPlane.rotateX(-Math.PI / 2);
-
-  const dashPositions: number[] = [];
-  for (let z = 110; z >= -runwayLen * 0.9; z -= 68) {
-    dashPositions.push(z);
+  const cm = geo.getAttribute('aColorMetal');
+  const vCols = new Float32Array(cm.count * 3);
+  for (let i = 0; i < cm.count; i++) {
+    vCols[i * 3] = cm.getX(i);
+    vCols[i * 3 + 1] = cm.getY(i);
+    vCols[i * 3 + 2] = cm.getZ(i);
   }
-  const totalMarks = dashPositions.length + 2 + 8 + 4;
-  const marksMesh = new InstancedMesh(unitPlane, markMat, totalMarks);
-  const m = new Matrix4();
-  const pos = new Vector3();
-  const quat = new Quaternion();
-  const scl = new Vector3();
-
-  let idx = 0;
-  for (let i = 0; i < dashPositions.length; i++) {
-    pos.set(0, 0.08, dashPositions[i]!);
-    scl.set(1.3, 1, 32);
-    m.compose(pos, quat, scl);
-    marksMesh.setMatrixAt(idx++, m);
-  }
-  for (const side of [-1, 1]) {
-    pos.set(side * (runwayWidth * 0.46), 0.08, -runwayLen * 0.45);
-    scl.set(0.85, 1, runwayLen);
-    m.compose(pos, quat, scl);
-    marksMesh.setMatrixAt(idx++, m);
-  }
-  for (let i = -4; i <= 4; i++) {
-    if (i === 0) continue;
-    pos.set(i * 4.5, 0.09, 130);
-    scl.set(2.1, 1, 24);
-    m.compose(pos, quat, scl);
-    marksMesh.setMatrixAt(idx++, m);
-  }
-  for (const zTarget of [-260, -480]) {
-    for (const side of [-1, 1]) {
-      pos.set(side * 11, 0.09, zTarget);
-      scl.set(5.4, 1, 36);
-      m.compose(pos, quat, scl);
-      marksMesh.setMatrixAt(idx++, m);
-    }
-  }
-  marksMesh.instanceMatrix.needsUpdate = true;
-  marksMesh.frustumCulled = false;
-  group.add(marksMesh);
-
-  const lampCount = 42;
-  const lampGeo = new BoxGeometry(0.65, 0.45, 0.65);
-  const lampMat = new MeshBasicMaterial({ color: 0xffe4a3 });
-  const lamps = new InstancedMesh(lampGeo, lampMat, lampCount);
-  let lIdx = 0;
-  for (let i = 0; i < lampCount / 2; i++) {
-    const z = 140 - i * 155;
-    for (const side of [-1, 1]) {
-      pos.set(side * (runwayWidth * 0.54), 0.25, z);
-      scl.set(1, 1, 1);
-      m.compose(pos, quat, scl);
-      lamps.setMatrixAt(lIdx++, m);
-    }
-  }
-  lamps.instanceMatrix.needsUpdate = true;
-  lamps.frustumCulled = false;
-  group.add(lamps);
-
-  const bldgGeo = new BoxGeometry(1, 1, 1);
-  const bldgMat = new MeshLambertMaterial({ color: 0x626c76 });
-  const bldgDefs = [
-    { x: 96, y: 7, z: -120, sx: 34, sy: 14, sz: 44 },
-    { x: 96, y: 7, z: -210, sx: 34, sy: 14, sz: 44 },
-    { x: 96, y: 7, z: -300, sx: 34, sy: 14, sz: 44 },
-    { x: 82, y: 15, z: -430, sx: 14, sy: 30, sz: 14 },
-    { x: -110, y: 6, z: -560, sx: 40, sy: 12, sz: 32 },
-    { x: 105, y: 6, z: -920, sx: 46, sy: 12, sz: 36 }
-  ];
-  const bldgs = new InstancedMesh(bldgGeo, bldgMat, bldgDefs.length);
-  for (let i = 0; i < bldgDefs.length; i++) {
-    const b = bldgDefs[i]!;
-    pos.set(b.x, b.y, b.z);
-    scl.set(b.sx, b.sy, b.sz);
-    m.compose(pos, quat, scl);
-    bldgs.setMatrixAt(i, m);
-  }
-  bldgs.instanceMatrix.needsUpdate = true;
-  bldgs.frustumCulled = false;
-  group.add(bldgs);
-
-  return group;
-}
-
-function createTargetMarker(): Group {
-  const g = new Group();
-  const body = new Mesh(
-    new OctahedronGeometry(10, 0),
-    new MeshLambertMaterial({
-      color: 0xe84855,
-      emissive: 0x6b101d
-    })
-  );
-  g.add(body);
-
-  const ring = new Mesh(
-    new RingGeometry(15, 18.5, 16),
-    new MeshBasicMaterial({ color: 0xff6b7a, side: DoubleSide })
-  );
-  ring.rotation.x = Math.PI / 2;
-  g.add(ring);
-  return g;
+  geo.setAttribute('color', new BufferAttribute(vCols, 3));
+  return new Mesh(geo, new MeshBasicMaterial({ vertexColors: true, side: DoubleSide, fog: true }));
 }
 
 /**
- * 高性能浮动原点 Three.js DCS 战术 3D 视景同步层：
- * - Early-Z 后置天空穹顶（零被遮挡像素着色）+ 预烘焙光照地表/跑道 + Lambert/Phong 轻量着色；
- * - O(1) 滑动窗口局部上传航迹 + 动态分辨率缩放（DRS）+ 同 seq 零冗余重绘跳过；
- * - 内置 3D->2D 目标投影桥接，零 GC 向平显 HUD 输出精确 TD Box 与离轴指示。
+ * 极轻量化军工战术 3D 渲染管线（DCS Lite 质感 + 70% Draw Call 瘦身）：
+ * - 三机型静态机身 1 DC 合批 + 菲涅尔金属蒙皮/镀膜座舱盖 Shader + 单 DC 程序化马赫钻石尾焰；
+ * - 全部验证弹 InstancedMesh 1 DC + 目标 1 DC + 跑道 2 DC + 大气透视融天地表 1 DC；
+ * - Early-Z 后置片元瑞利天空 + O(1) 局部上传航迹 + 座舱风挡与大迎角抖振 + 零堆分配热路径。
  */
 export class FlightScene {
   private readonly container: HTMLElement;
@@ -1386,16 +1081,17 @@ export class FlightScene {
   private readonly fog: FogExp2;
 
   private readonly skyDome: SkyDomeRig;
-  private readonly groundPlane: Mesh;
-  private readonly gridHelper: GridHelper;
+  private readonly terrain: TerrainRig;
   private readonly runwayGroup: Group;
   private readonly cloudDeck: InstancedMesh;
 
   private readonly skinTextureCache = new Map<AirframeKind, CanvasTexture>();
 
   private fighterRig: FighterRig | null = null;
-  private vehicleRigs: VehicleRig[] = [];
-  private targetMarkers: Group[] = [];
+  private missileInstancedMesh: InstancedMesh | null = null;
+  private missileMat: ShaderMaterial | null = null;
+  private vehicleSlots: VehicleSlot[] = [];
+  private targetMarkers: Mesh[] = [];
   private currentMeta: ScenarioRuntimeMeta | null = null;
 
   private readonly fighterTrail: AnchoredTrail;
@@ -1412,7 +1108,7 @@ export class FlightScene {
   private orbitYaw = 0.48;
   private orbitPitch = 0.24;
   private orbitDistance = 26;
-  private chaseDistance = 22;
+  private chaseDistance = 21;
   private pointerDown = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
@@ -1420,7 +1116,7 @@ export class FlightScene {
   private lastRenderedSeq = -1;
   private sceneDirty = true;
 
-  // 预分配热路径临时对象（零 GC）
+  // 预分配热路径临时对象（严格零 GC）
   private readonly tmpVecA = new Vector3();
   private readonly tmpVecB = new Vector3();
   private readonly tmpCamPos = new Vector3();
@@ -1428,15 +1124,20 @@ export class FlightScene {
   private readonly tmpCamUp = new Vector3(0, 1, 0);
   private readonly tmpProj = new Vector3();
   private readonly tmpCamForward = new Vector3();
-  private readonly smoothCamOffset = new Vector3(0, 5.5, 22);
-  private readonly lowZenith = new Color(0x1b4b86);
-  private readonly highZenith = new Color(0x06152c);
-  private readonly lowMid = new Color(0x5a94cd);
-  private readonly highMid = new Color(0x1b477e);
-  private readonly lowHorizon = new Color(0xcbd9e2);
-  private readonly highHorizon = new Color(0x6d99c2);
-  private readonly lowFog = new Color(0xb5c7d4);
-  private readonly highFog = new Color(0x4b76a3);
+  private readonly tmpMat4 = new Matrix4();
+  private readonly tmpScaleOne = new Vector3(1, 1, 1);
+  private readonly tmpScaleZero = new Vector3(0, 0, 0);
+  private readonly tmpBuffet = { x: 0, y: 0 };
+  private readonly smoothCamOffset = new Vector3(0, 5.2, 21);
+
+  private readonly lowZenith = new Color(0x0f2f5e);
+  private readonly highZenith = new Color(0x051024);
+  private readonly lowMid = new Color(0x467db8);
+  private readonly highMid = new Color(0x163d70);
+  private readonly lowHorizon = new Color(0xc2d5e3);
+  private readonly highHorizon = new Color(0x638fb8);
+  private readonly lowFog = new Color(0xb6cad9);
+  private readonly highFog = new Color(0x4a729e);
 
   private readonly onPointerDownBound: (e: PointerEvent) => void;
   private readonly onPointerMoveBound: (e: PointerEvent) => void;
@@ -1503,43 +1204,26 @@ export class FlightScene {
     this.renderer = renderer;
 
     this.scene = new Scene();
-    this.scene.background = new Color(0x5288be);
-    this.fog = new FogExp2(0xb5c7d4, 0.000044);
+    this.scene.background = new Color(0x467db8);
+    this.fog = new FogExp2(0xb6cad9, 0.000045);
     this.scene.fog = this.fog;
 
     this.camera = new PerspectiveCamera(
       56,
       (container.clientWidth || 1280) / Math.max(1, container.clientHeight || 720),
-      0.3,
-      56000
+      0.28,
+      58000
     );
-
-    const hemi = new HemisphereLight(0xa3cef5, 0x5c594f, 1.15);
-    this.scene.add(hemi);
-
-    const sun = new DirectionalLight(0xfff4e0, 2.25);
-    sun.position.copy(SUN_DIR_WORLD).multiplyScalar(420);
-    this.scene.add(sun);
 
     this.skyDome = createSkyDome();
     this.scene.add(this.skyDome.mesh);
 
-    const groundTex = createTerrainTexture();
-    const groundGeo = new PlaneGeometry(68000, 68000);
-    groundGeo.rotateX(-Math.PI / 2);
-    const groundMat = new MeshBasicMaterial({
-      color: 0xd0dad0,
-      map: groundTex ?? undefined,
-      fog: true
-    });
-    this.groundPlane = new Mesh(groundGeo, groundMat);
-    this.scene.add(this.groundPlane);
-
-    this.gridHelper = new GridHelper(18000, 36, 0x6f8b80, 0x4b625a);
-    const gridMat = this.gridHelper.material as Material;
-    gridMat.transparent = true;
-    gridMat.opacity = this.qualityProfile.terrainGridOpacity;
-    this.scene.add(this.gridHelper);
+    this.terrain = createAtmosphericTerrain(
+      SUN_DIR_WORLD,
+      this.lowHorizon,
+      this.qualityProfile.terrainGridOpacity
+    );
+    this.scene.add(this.terrain.mesh);
 
     this.runwayGroup = createRunwayGroup();
     this.scene.add(this.runwayGroup);
@@ -1548,17 +1232,17 @@ export class FlightScene {
     this.cloudDeck.count = this.qualityProfile.cloudCount;
     this.scene.add(this.cloudDeck);
 
-    this.fighterTrail = createAnchoredTrail(FIGHTER_TRAIL_POINTS, 0xdbeeff, 0.52);
+    this.fighterTrail = createAnchoredTrail(FIGHTER_TRAIL_POINTS, 0xd8ecff, 0.48);
     this.scene.add(this.fighterTrail.line);
 
-    const leftTipTrail = createAnchoredTrail(WINGTIP_TRAIL_POINTS, 0xf2f7fc, 0.48);
-    const rightTipTrail = createAnchoredTrail(WINGTIP_TRAIL_POINTS, 0xf2f7fc, 0.48);
+    const leftTipTrail = createAnchoredTrail(WINGTIP_TRAIL_POINTS, 0xf2f7fc, 0.46);
+    const rightTipTrail = createAnchoredTrail(WINGTIP_TRAIL_POINTS, 0xf2f7fc, 0.46);
     this.wingtipTrails = [leftTipTrail, rightTipTrail];
     this.scene.add(leftTipTrail.line);
     this.scene.add(rightTipTrail.line);
 
     for (let i = 0; i < MAX_TELEMETRY_TARGETS; i++) {
-      const m = createTargetMarker();
+      const m = createMergedTargetMarker();
       m.visible = false;
       this.scene.add(m);
       this.targetMarkers.push(m);
@@ -1608,6 +1292,17 @@ export class FlightScene {
     return this.drsScale;
   }
 
+  public getRenderInfo(): SceneRenderInfo {
+    const info = this.renderer?.info;
+    return {
+      calls: info?.render.calls ?? 0,
+      triangles: info?.render.triangles ?? 0,
+      geometries: info?.memory.geometries ?? 0,
+      textures: info?.memory.textures ?? 0,
+      drsScale: this.drsScale
+    };
+  }
+
   /** 根据主线程实测帧间隔 EMA 自动调节 DRS 像素倍率与低开销云层预算 */
   public updateAdaptivePerformance(frameIntervalEmaMs: number, nowMs: number): void {
     if (nowMs - this.lastDrsAdjustMs < 550) return;
@@ -1616,7 +1311,6 @@ export class FlightScene {
     this.lastDrsAdjustMs = nowMs;
     this.drsScale = nextScale;
     this.applyEffectivePixelRatio();
-    // 高负载下自动收缩云层与翼尖拉烟以保障流畅度
     if (this.drsScale < 0.78) {
       this.cloudDeck.count = Math.min(4, this.qualityProfile.cloudCount);
     } else {
@@ -1653,8 +1347,7 @@ export class FlightScene {
       this.drsScale < 0.78
         ? Math.min(4, this.qualityProfile.cloudCount)
         : this.qualityProfile.cloudCount;
-    const gridMat = this.gridHelper.material as Material;
-    gridMat.opacity = this.qualityProfile.terrainGridOpacity;
+    this.terrain.uniforms.uGridOpacity.value = this.qualityProfile.terrainGridOpacity;
     if (!this.qualityProfile.enableWingtipTrails) {
       resetAnchoredTrail(this.wingtipTrails[0]);
       resetAnchoredTrail(this.wingtipTrails[1]);
@@ -1681,18 +1374,35 @@ export class FlightScene {
   private getOrCreateSkinTexture(kind: AirframeKind): CanvasTexture | null {
     let tex = this.skinTextureCache.get(kind) ?? null;
     if (!tex) {
-      tex = createAirframeSkinTexture(kind);
+      tex = createAirframePanelTexture(kind);
       if (tex) this.skinTextureCache.set(kind, tex);
     }
     return tex;
   }
 
+  private disposeVehicles(): void {
+    if (this.missileInstancedMesh) {
+      this.scene.remove(this.missileInstancedMesh);
+      disposeObjectTree(this.missileInstancedMesh);
+      this.missileInstancedMesh = null;
+      this.missileMat = null;
+    }
+    for (const slot of this.vehicleSlots) {
+      this.scene.remove(slot.flameMesh);
+      disposeObjectTree(slot.flameMesh);
+      this.scene.remove(slot.trail.line);
+      disposeObjectTree(slot.trail.line);
+    }
+    this.vehicleSlots = [];
+  }
+
   public configureScenario(meta: ScenarioRuntimeMeta, preserveIfSame = false): void {
+    const targetVehicleCount = Math.min(meta.vehicleKinds.length, MAX_TELEMETRY_VEHICLES);
     const canReuse =
       preserveIfSame &&
       this.currentMeta?.scenarioId === meta.scenarioId &&
       this.fighterRig?.kind === meta.airframeKind &&
-      this.vehicleRigs.length === Math.min(meta.vehicleKinds.length, MAX_TELEMETRY_VEHICLES);
+      this.vehicleSlots.length === targetVehicleCount;
 
     this.currentMeta = meta;
     this.sceneDirty = true;
@@ -1703,40 +1413,99 @@ export class FlightScene {
     }
 
     if (this.fighterRig) {
-      // 剥离缓存复用蒙皮纹理后再释放机体几何与材质，避免重复绘制且零显存泄漏
-      this.fighterRig.fuselageMat.map = null;
+      // 剥离缓存蒙皮纹理后再释放机体几何与材质，避免误删共享纹理并确保零泄漏
+      if (this.fighterRig.airframeMat.uniforms.uMap) {
+        this.fighterRig.airframeMat.uniforms.uMap.value = null;
+      }
       this.scene.remove(this.fighterRig.root);
       disposeObjectTree(this.fighterRig.root);
       this.fighterRig = null;
     }
-    for (const vr of this.vehicleRigs) {
-      this.scene.remove(vr.root);
-      disposeObjectTree(vr.root);
-      this.scene.remove(vr.trail.line);
-      disposeObjectTree(vr.trail.line);
-    }
-    this.vehicleRigs = [];
+    this.disposeVehicles();
 
     const cachedSkin = this.getOrCreateSkinTexture(meta.airframeKind);
-    this.fighterRig = createFighterRig(meta.airframeKind, cachedSkin);
+    this.fighterRig = createFighterRig(
+      meta.airframeKind,
+      cachedSkin,
+      SUN_DIR_WORLD,
+      this.fog.color,
+      this.fog.density
+    );
     this.scene.add(this.fighterRig.root);
 
-    for (let i = 0; i < Math.min(meta.vehicleKinds.length, MAX_TELEMETRY_VEHICLES); i++) {
-      const isMr = meta.vehicleKinds[i] === 'mr_glide';
-      this.vehicleRigs.push(createVehicleRig(this.scene, isMr));
+    if (targetVehicleCount > 0) {
+      const isMr = meta.vehicleKinds[0] === 'mr_glide';
+      const missileGeo = createMergedMissileGeometry(isMr);
+      const missileMat = createMilitaryAirframeMaterial(
+        null,
+        SUN_DIR_WORLD,
+        this.fog.color,
+        this.fog.density
+      );
+      const inst = new InstancedMesh(missileGeo, missileMat, targetVehicleCount);
+      inst.frustumCulled = false;
+      inst.instanceMatrix.setUsage(DynamicDrawUsage);
+      this.scene.add(inst);
+      this.missileInstancedMesh = inst;
+      this.missileMat = missileMat;
+
+      // 导弹共享单 DC 体积火焰几何（仅燃烧时 visible）
+      const mLen = isMr ? 3.5 : 2.85;
+      const mRad = isMr ? 0.11 : 0.088;
+      const flameLen = 3.2;
+      const sharedFlameGeo = new CylinderGeometry(mRad * 1.9, mRad * 0.25, flameLen, 10, 6, true);
+      const uvAttr = sharedFlameGeo.getAttribute('uv');
+      for (let k = 0; k < uvAttr.count; k++) {
+        uvAttr.setY(k, 1.0 - uvAttr.getY(k));
+      }
+      sharedFlameGeo.rotateX(-Math.PI / 2);
+      sharedFlameGeo.translate(0, 0, mLen * 0.5 + flameLen * 0.5);
+
+      for (let i = 0; i < targetVehicleCount; i++) {
+        const { material: fMat, uniforms: fUni } = createAfterburnerPlumeMaterial();
+        const fMesh = new Mesh(sharedFlameGeo, fMat);
+        fMesh.visible = false;
+        fMesh.renderOrder = 21;
+        this.scene.add(fMesh);
+
+        const trail = createAnchoredTrail(
+          VEHICLE_TRAIL_POINTS,
+          isMr ? 0xedf6ff : 0xfff3d8,
+          0.86
+        );
+        this.scene.add(trail.line);
+
+        this.vehicleSlots.push({
+          pos: new Vector3(),
+          quat: new Quaternion(),
+          flameMesh: fMesh,
+          flameUniforms: fUni,
+          trail,
+          visible: false
+        });
+      }
     }
 
-    this.smoothCamOffset.set(0, this.chaseDistance * 0.25, this.chaseDistance);
+    this.smoothCamOffset.set(0, this.chaseDistance * 0.24, this.chaseDistance);
     this.clearTrails();
-    this.renderer?.compile(this.scene, this.camera);
+    // 预热编译尾焰与座舱框着色器，避免首次开加力或切座舱时触发运行期 Shader 编译尖峰
+    if (this.renderer && this.fighterRig) {
+      const rig = this.fighterRig;
+      const prevCockpit = rig.cockpitFrame.visible;
+      rig.cockpitFrame.visible = true;
+      for (const nz of rig.nozzles) nz.plumeMesh.visible = true;
+      this.renderer.compile(this.scene, this.camera);
+      rig.cockpitFrame.visible = prevCockpit;
+      for (const nz of rig.nozzles) nz.plumeMesh.visible = false;
+    }
   }
 
   public clearTrails(): void {
     resetAnchoredTrail(this.fighterTrail);
     resetAnchoredTrail(this.wingtipTrails[0]);
     resetAnchoredTrail(this.wingtipTrails[1]);
-    for (const vr of this.vehicleRigs) {
-      resetAnchoredTrail(vr.trail);
+    for (const slot of this.vehicleSlots) {
+      resetAnchoredTrail(slot.trail);
     }
     this.sceneDirty = true;
   }
@@ -1769,7 +1538,6 @@ export class FlightScene {
     }
 
     const seq = frame[TF_SEQ]!;
-    // 零冗余帧跳过：同 seq 且未主动改视角/缩放时直接跳过 WebGL 重复渲染
     if (seq === this.lastRenderedSeq && !this.sceneDirty) {
       return false;
     }
@@ -1780,7 +1548,7 @@ export class FlightScene {
     const fN = frame[TF_F_POS_N]!;
     const fE = frame[TF_F_POS_E]!;
     const fD = frame[TF_F_POS_D]!;
-    const vCount = Math.min(Math.round(frame[TF_VEHICLE_COUNT]!), this.vehicleRigs.length);
+    const vCount = Math.min(Math.round(frame[TF_VEHICLE_COUNT]!), this.vehicleSlots.length);
 
     let activeVehicleIdx = -1;
     if (this.cameraMode === 'missile') {
@@ -1806,17 +1574,16 @@ export class FlightScene {
     const groundY = originD;
     const terrOffX = -(((originE % TERRAIN_TILE_M) + TERRAIN_TILE_M) % TERRAIN_TILE_M);
     const terrOffZ = ((originN % TERRAIN_TILE_M) + TERRAIN_TILE_M) % TERRAIN_TILE_M;
-    this.groundPlane.position.set(terrOffX, groundY - 0.12, terrOffZ);
+    this.terrain.mesh.position.set(terrOffX, groundY - 0.12, terrOffZ);
+    this.terrain.uniforms.uTileOrigin.value.set(originE - terrOffX, 0, -originN - terrOffZ);
 
-    const gridOffX = -(((originE % GRID_TILE_M) + GRID_TILE_M) % GRID_TILE_M);
-    const gridOffZ = ((originN % GRID_TILE_M) + GRID_TILE_M) % GRID_TILE_M;
-    this.gridHelper.position.set(gridOffX, groundY + 0.02, gridOffZ);
     this.runwayGroup.position.set(-originE, groundY, originN);
 
     const cloudOffX = -(((originE % CLOUD_WRAP_M) + CLOUD_WRAP_M) % CLOUD_WRAP_M) + CLOUD_WRAP_M * 0.5;
     const cloudOffZ = (((originN % CLOUD_WRAP_M) + CLOUD_WRAP_M) % CLOUD_WRAP_M) - CLOUD_WRAP_M * 0.5;
     this.cloudDeck.position.set(cloudOffX, groundY, cloudOffZ);
 
+    // 高度感知大气色彩同步（天空穹顶 / 地形大气透视 / 机身雾化三者严格同色）
     const altKm = Math.max(0, -originD / 1000);
     const skyMix = Math.min(1, altKm / 12);
     this.skyDome.uniforms.uZenithColor.value.copy(this.lowZenith).lerp(this.highZenith, skyMix);
@@ -1826,21 +1593,35 @@ export class FlightScene {
     this.fog.density = 0.000046 - skyMix * 0.000024;
     (this.scene.background as Color).copy(this.skyDome.uniforms.uMidColor.value);
 
+    this.terrain.uniforms.uHorizonColor.value.copy(this.skyDome.uniforms.uHorizonColor.value);
+    this.terrain.uniforms.uFogDensity.value = this.fog.density;
+
     const rig = this.fighterRig;
+    const afUni = rig.airframeMat.uniforms;
+    (afUni.uFogColor!.value as Color).copy(this.fog.color);
+    afUni.uFogDensity!.value = this.fog.density;
+    (afUni.uSkyColor!.value as Color).copy(this.skyDome.uniforms.uMidColor.value).lerp(this.skyDome.uniforms.uHorizonColor.value, 0.35);
+
+    if (this.missileMat) {
+      (this.missileMat.uniforms.uFogColor!.value as Color).copy(this.fog.color);
+      this.missileMat.uniforms.uFogDensity!.value = this.fog.density;
+    }
+
     nedDeltaToThree(fN - originN, fE - originE, fD - originD, rig.root.position);
     nedQuatToThree(frame[TF_F_Q0]!, frame[TF_F_Q1]!, frame[TF_F_Q2]!, frame[TF_F_Q3]!, rig.root.quaternion);
 
+    // 操纵面联动
     const dE = frame[TF_F_DELTA_E]!;
     const dA = frame[TF_F_DELTA_A]!;
     const dR = frame[TF_F_DELTA_R]!;
-    rig.leftElevator.rotation.x = dE;
-    rig.rightElevator.rotation.x = dE;
+    rig.elevators.rotation.x = dE;
     rig.rightAileron.rotation.x = -dA;
     rig.leftAileron.rotation.x = dA;
     for (let i = 0; i < rig.rudders.length; i++) {
       rig.rudders[i]!.rotation.y = -dR;
     }
 
+    // 矢量喷口与单 DC 程序化体积加力尾焰
     const nozzleCount = Math.round(frame[TF_F_NOZZLE_COUNT]!);
     const n0 = frame[TF_F_NOZZLE_0]!;
     const n1 = frame[TF_F_NOZZLE_1]!;
@@ -1850,7 +1631,7 @@ export class FlightScene {
     const throttle = frame[TF_F_THROTTLE]!;
     const spool = frame[TF_F_SPOOL]!;
     const simTime = frame[TF_TIME_SEC]!;
-    const flicker = 0.94 + 0.06 * Math.sin(simTime * 52);
+    const flicker = 0.96 + 0.04 * Math.sin(simTime * 54);
 
     for (let i = 0; i < rig.nozzles.length; i++) {
       const nz = rig.nozzles[i]!;
@@ -1868,34 +1649,21 @@ export class FlightScene {
       const isAb = (abMask & (1 << i)) !== 0;
       const flameIntensity = Math.max(0, Math.min(1, spool * 0.65 + throttle * 0.35));
       const visible = flameIntensity > 0.14;
-      nz.outerFlame.visible = visible;
-      nz.innerCore.visible = visible && (isAb || flameIntensity > 0.45);
-
-      const lenScale = (isAb ? 1.15 + throttle * 0.95 : 0.28 + flameIntensity * 0.52) * flicker;
-      const radScale = isAb ? 1.12 : 0.72;
-      nz.outerFlame.scale.set(radScale, radScale, lenScale);
-      nz.innerCore.scale.set(isAb ? 1.05 : 0.65, isAb ? 1.05 : 0.65, lenScale * 0.85);
-
-      const outerMat = nz.outerFlame.material as MeshBasicMaterial;
-      outerMat.color.setHex(isAb ? 0x5aaeff : 0xff8b2e);
-      outerMat.opacity = isAb ? 0.78 : 0.45;
-
-      const coreMat = nz.innerCore.material as MeshBasicMaterial;
-      coreMat.color.setHex(isAb ? 0xf2faff : 0xffe4b3);
-      coreMat.opacity = isAb ? 0.94 : 0.55;
-
-      for (let r = 0; r < nz.machRings.length; r++) {
-        const ring = nz.machRings[r]!;
-        ring.visible = isAb;
-        if (isAb) {
-          const pulse = 0.92 + 0.12 * Math.sin(simTime * 46 + r * 1.7);
-          const shrink = 1 - r * 0.18;
-          ring.scale.set(shrink * pulse, shrink * pulse, (0.85 + throttle * 0.35) * pulse);
-        }
+      nz.plumeMesh.visible = visible;
+      if (visible) {
+        const lenScale = (isAb ? 0.92 + throttle * 0.65 : 0.24 + flameIntensity * 0.38) * flicker;
+        const radScale = isAb ? 1.08 : 0.72;
+        nz.plumeMesh.scale.set(radScale, radScale, lenScale);
+        nz.plumeUniforms.uTime.value = simTime;
+        nz.plumeUniforms.uIntensity.value = isAb ? 0.95 : flameIntensity * 0.72;
+        nz.plumeUniforms.uAfterburner.value = isAb ? 1.0 : 0.0;
       }
     }
 
     rig.gearGroup.visible = frame[TF_F_GEAR_DEPLOYED]! > 0.5;
+    const isCockpit = this.cameraMode === 'cockpit';
+    rig.cockpitFrame.visible = isCockpit;
+    rig.canopyMesh.visible = !isCockpit;
 
     appendAndSyncAnchoredTrail(this.fighterTrail, fN, fE, fD, 18, originN, originE, originD, true);
 
@@ -1930,54 +1698,58 @@ export class FlightScene {
       }
     }
 
-    for (let i = 0; i < vCount; i++) {
-      const vr = this.vehicleRigs[i]!;
-      const base = TF_VEHICLES_OFFSET + i * VEHICLE_BLOCK_STRIDE;
-      const flags = Math.round(frame[base + V_OFF_FLAGS]!);
-      const mounted = (flags & V_FLAG_MOUNTED) !== 0;
-      const burning = (flags & V_FLAG_BURNING) !== 0;
+    // 全部验证弹 InstancedMesh 合批同步（1 DC）
+    if (this.missileInstancedMesh && vCount > 0) {
+      for (let i = 0; i < vCount; i++) {
+        const slot = this.vehicleSlots[i]!;
+        const base = TF_VEHICLES_OFFSET + i * VEHICLE_BLOCK_STRIDE;
+        const flags = Math.round(frame[base + V_OFF_FLAGS]!);
+        const mounted = (flags & V_FLAG_MOUNTED) !== 0;
+        const burning = (flags & V_FLAG_BURNING) !== 0;
 
-      if (mounted) {
-        const anchor = rig.hardpointAnchors[i];
-        if (anchor) {
-          this.tmpVecA.copy(anchor).applyQuaternion(rig.root.quaternion).add(rig.root.position);
-          vr.root.position.copy(this.tmpVecA);
-          vr.root.quaternion.copy(rig.root.quaternion);
-          vr.root.visible = true;
-          vr.flameOuter.visible = false;
-          vr.flameCore.visible = false;
+        if (mounted) {
+          const anchor = rig.hardpointAnchors[i];
+          if (anchor) {
+            slot.pos.copy(anchor).applyQuaternion(rig.root.quaternion).add(rig.root.position);
+            slot.quat.copy(rig.root.quaternion);
+            slot.visible = true;
+            this.tmpMat4.compose(slot.pos, slot.quat, this.tmpScaleOne);
+          } else {
+            slot.visible = false;
+            this.tmpMat4.compose(slot.pos, slot.quat, this.tmpScaleZero);
+          }
+          slot.flameMesh.visible = false;
+          if (slot.trail.count > 0) {
+            resetAnchoredTrail(slot.trail);
+          }
         } else {
-          vr.root.visible = false;
+          const vN = frame[base + V_OFF_POS_N]!;
+          const vE = frame[base + V_OFF_POS_E]!;
+          const vD = frame[base + V_OFF_POS_D]!;
+          slot.visible = true;
+          nedDeltaToThree(vN - originN, vE - originE, vD - originD, slot.pos);
+          nedQuatToThree(
+            frame[base + V_OFF_Q0]!,
+            frame[base + V_OFF_Q1]!,
+            frame[base + V_OFF_Q2]!,
+            frame[base + V_OFF_Q3]!,
+            slot.quat
+          );
+          this.tmpMat4.compose(slot.pos, slot.quat, this.tmpScaleOne);
+          slot.flameMesh.visible = burning;
+          if (burning) {
+            slot.flameMesh.position.copy(slot.pos);
+            slot.flameMesh.quaternion.copy(slot.quat);
+            slot.flameMesh.scale.set(1, 1, flicker);
+            slot.flameUniforms.uTime.value = simTime;
+            slot.flameUniforms.uIntensity.value = 1.0;
+            slot.flameUniforms.uAfterburner.value = 0.2;
+          }
+          appendAndSyncAnchoredTrail(slot.trail, vN, vE, vD, 14, originN, originE, originD, true);
         }
-        if (vr.trail.count > 0) {
-          resetAnchoredTrail(vr.trail);
-        }
-      } else {
-        const vN = frame[base + V_OFF_POS_N]!;
-        const vE = frame[base + V_OFF_POS_E]!;
-        const vD = frame[base + V_OFF_POS_D]!;
-        vr.root.visible = true;
-        nedDeltaToThree(vN - originN, vE - originE, vD - originD, vr.root.position);
-        nedQuatToThree(
-          frame[base + V_OFF_Q0]!,
-          frame[base + V_OFF_Q1]!,
-          frame[base + V_OFF_Q2]!,
-          frame[base + V_OFF_Q3]!,
-          vr.root.quaternion
-        );
-        vr.flameOuter.visible = burning;
-        vr.flameCore.visible = burning;
-        if (burning) {
-          vr.flameOuter.scale.set(1, 1, flicker);
-          vr.flameCore.scale.set(1, 1, flicker);
-        }
-        const finE = frame[base + V_OFF_FIN_E]!;
-        const finR = frame[base + V_OFF_FIN_R]!;
-        for (let f = 0; f < vr.fins.length; f++) {
-          vr.fins[f]!.rotation.x = (f % 2 === 0 ? finE : finR) * 0.8;
-        }
-        appendAndSyncAnchoredTrail(vr.trail, vN, vE, vD, 14, originN, originE, originD, true);
+        this.missileInstancedMesh.setMatrixAt(i, this.tmpMat4);
       }
+      this.missileInstancedMesh.instanceMatrix.needsUpdate = true;
     }
 
     const tCount = Math.min(Math.round(frame[TF_TARGET_COUNT]!), MAX_TELEMETRY_TARGETS);
@@ -2047,8 +1819,19 @@ export class FlightScene {
     const fQuat = rig.root.quaternion;
 
     if (this.cameraMode === 'cockpit') {
-      this.tmpVecA.set(0, 1.05, -2.65).applyQuaternion(fQuat).add(fPos);
-      this.tmpVecB.set(0, 0.85, -80).applyQuaternion(fQuat).add(fPos);
+      const scale = rig.kind === 'su35' ? 1.28 : rig.kind === 'fa18_harv' ? 1.1 : 1.0;
+      const alphaDeg = (frame[TF_F_ALPHA]! * 180) / Math.PI;
+      const nzG = frame[TF_F_NZ]!;
+      const buffet = computeCockpitBuffetOffset(alphaDeg, nzG, frame[TF_TIME_SEC]!, this.tmpBuffet);
+
+      this.tmpVecA
+        .set(buffet.x, 0.98 * scale + buffet.y, -2.52 * scale)
+        .applyQuaternion(fQuat)
+        .add(fPos);
+      this.tmpVecB
+        .set(buffet.x * 2.2, 0.88 * scale + buffet.y * 2.2, -80)
+        .applyQuaternion(fQuat)
+        .add(fPos);
       this.tmpCamUp.set(0, 1, 0).applyQuaternion(fQuat);
       this.camera.position.copy(this.tmpVecA);
       this.camera.up.copy(this.tmpCamUp);
@@ -2057,11 +1840,11 @@ export class FlightScene {
     }
 
     if (this.cameraMode === 'missile' && activeVehicleIdx >= 0) {
-      const vr = this.vehicleRigs[activeVehicleIdx]!;
-      this.tmpVecA.set(0, 2.2, 8.5).applyQuaternion(vr.root.quaternion).add(vr.root.position);
+      const slot = this.vehicleSlots[activeVehicleIdx]!;
+      this.tmpVecA.set(0, 2.2, 8.5).applyQuaternion(slot.quat).add(slot.pos);
       this.camera.position.copy(this.tmpVecA);
       this.camera.up.set(0, 1, 0);
-      this.camera.lookAt(vr.root.position);
+      this.camera.lookAt(slot.pos);
       return;
     }
 
@@ -2087,21 +1870,21 @@ export class FlightScene {
     if (speed > 20) {
       nedDeltaToThree(vN, vE, vD, this.tmpVecA).normalize();
       this.tmpVecB.copy(this.tmpVecA).multiplyScalar(-this.chaseDistance);
-      this.tmpVecB.y += this.chaseDistance * 0.24;
+      this.tmpVecB.y += this.chaseDistance * 0.22;
     } else {
-      this.tmpVecB.set(0, this.chaseDistance * 0.25, this.chaseDistance).applyQuaternion(fQuat);
+      this.tmpVecB.set(0, this.chaseDistance * 0.24, this.chaseDistance).applyQuaternion(fQuat);
     }
 
     this.smoothCamOffset.lerp(this.tmpVecB, 0.14);
     this.tmpCamPos.copy(fPos).add(this.smoothCamOffset);
-    const minCamY = this.groundPlane.position.y + 1.4;
+    const minCamY = this.terrain.mesh.position.y + 1.4;
     if (this.tmpCamPos.y < minCamY) {
       this.tmpCamPos.y = minCamY;
     }
     this.camera.position.copy(this.tmpCamPos);
     this.camera.up.set(0, 1, 0);
     this.tmpCamTarget.copy(fPos);
-    this.tmpCamTarget.y += 0.9;
+    this.tmpCamTarget.y += 0.85;
     this.camera.lookAt(this.tmpCamTarget);
   }
 
@@ -2118,7 +1901,9 @@ export class FlightScene {
     el.removeEventListener('wheel', this.onWheelBound);
 
     if (this.fighterRig) {
-      this.fighterRig.fuselageMat.map = null;
+      if (this.fighterRig.airframeMat.uniforms.uMap) {
+        this.fighterRig.airframeMat.uniforms.uMap.value = null;
+      }
       this.scene.remove(this.fighterRig.root);
       disposeObjectTree(this.fighterRig.root);
       this.fighterRig = null;
@@ -2128,13 +1913,8 @@ export class FlightScene {
     }
     this.skinTextureCache.clear();
 
-    for (const vr of this.vehicleRigs) {
-      this.scene.remove(vr.root);
-      disposeObjectTree(vr.root);
-      this.scene.remove(vr.trail.line);
-      disposeObjectTree(vr.trail.line);
-    }
-    this.vehicleRigs = [];
+    this.disposeVehicles();
+
     for (const m of this.targetMarkers) {
       this.scene.remove(m);
       disposeObjectTree(m);
@@ -2142,8 +1922,7 @@ export class FlightScene {
     this.targetMarkers = [];
 
     disposeObjectTree(this.skyDome.mesh);
-    disposeObjectTree(this.groundPlane);
-    disposeObjectTree(this.gridHelper);
+    disposeObjectTree(this.terrain.mesh);
     disposeObjectTree(this.runwayGroup);
     disposeObjectTree(this.cloudDeck);
     disposeObjectTree(this.fighterTrail.line);

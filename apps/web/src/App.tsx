@@ -17,7 +17,8 @@ import {
 import {
   FlightScene,
   type CameraMode,
-  type RenderQualityTier
+  type RenderQualityTier,
+  type SceneRenderInfo
 } from './render/FlightScene.js';
 import {
   ALL_SCENARIOS,
@@ -135,11 +136,44 @@ interface DebugBridge {
     reactRenderCount: number;
     touchControlsVisible: boolean;
     qualityTier: RenderQualityTier;
+    perfBadgeVisible: boolean;
+    renderInfo: SceneRenderInfo;
     isFullscreen: boolean;
     isPortrait: boolean;
     pilotCommand: FighterPilotCommand;
   };
   resetPerfCounters: () => void;
+}
+
+/**
+ * 2Hz 纯 DOM ref 性能监测角标格式化器（供真机直测，绝不触发 React 重渲染）
+ */
+export function formatPerfBadgeText(
+  fps: number,
+  drawCalls: number,
+  sceneMs: number,
+  hudMs: number
+): string {
+  const safeFps = Number.isFinite(fps) ? Math.round(fps) : 0;
+  return `${safeFps} FPS · ${drawCalls} DC · 3D ${sceneMs.toFixed(1)}ms · HUD ${hudMs.toFixed(1)}ms`;
+}
+
+/**
+ * 2Hz 低频 DOM ref 更新控制器（封装节流间隔判断，便于纯单测校验零 React 重渲染）
+ */
+export function syncPerfBadgeDom(
+  el: { textContent: string | null } | null,
+  lastUpdateMs: number,
+  nowMs: number,
+  fps: number,
+  drawCalls: number,
+  sceneMs: number,
+  hudMs: number,
+  intervalMs = 500
+): number {
+  if (!el || nowMs - lastUpdateMs < intervalMs) return lastUpdateMs;
+  el.textContent = formatPerfBadgeText(fps, drawCalls, sceneMs, hudMs);
+  return nowMs;
 }
 
 declare global {
@@ -177,6 +211,7 @@ export const App: React.FC = () => {
   const [hudVisible, setHudVisible] = useState<boolean>(true);
   const [audioEnabled, setAudioEnabled] = useState<boolean>(false);
   const [qualityTier, setQualityTier] = useState<RenderQualityTier>('standard');
+  const [perfBadgeVisible, setPerfBadgeVisible] = useState<boolean>(false);
   const [touchControlsVisible, setTouchControlsVisible] = useState<boolean>(detectMobileOrTouch);
   const [touchUserOverridden, setTouchUserOverridden] = useState<boolean>(false);
   const [portraitDismissed, setPortraitDismissed] = useState<boolean>(false);
@@ -218,6 +253,7 @@ export const App: React.FC = () => {
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const oscCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const debriefCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const perfBadgeRef = useRef<HTMLDivElement | null>(null);
 
   const clientRef = useRef<SimClient | null>(null);
   const sceneRef = useRef<FlightScene | null>(null);
@@ -239,6 +275,7 @@ export const App: React.FC = () => {
   const oscGroupRef = useRef<OscChannelGroup>(oscGroup);
   const touchVisibleRef = useRef<boolean>(touchControlsVisible);
   const qualityTierRef = useRef<RenderQualityTier>(qualityTier);
+  const perfBadgeVisibleRef = useRef<boolean>(perfBadgeVisible);
   const fullscreenRef = useRef<boolean>(isFullscreen);
   const portraitRef = useRef<boolean>(isPortrait);
   const lastSnapRef = useRef<number>(0);
@@ -262,6 +299,7 @@ export const App: React.FC = () => {
   oscGroupRef.current = oscGroup;
   touchVisibleRef.current = touchControlsVisible;
   qualityTierRef.current = qualityTier;
+  perfBadgeVisibleRef.current = perfBadgeVisible;
   fullscreenRef.current = isFullscreen;
   portraitRef.current = isPortrait;
 
@@ -470,13 +508,26 @@ export const App: React.FC = () => {
     let rafIntervalEma = 16.7;
     let lastEvalSeq = -1;
     let lastUiSyncMs = 0;
+    let lastPerfBadgeMs = 0;
     let lastDebriefSyncMs = 0;
+    let rafFrameCounter = 0;
+    let fpsWindowStartMs = lastRafNow;
+    let measuredFps = 60;
+    let sceneMsEma = 1.0;
+    let hudMsEma = 0.8;
 
     const renderLoop = (now: number) => {
       const rafDt = now - lastRafNow;
       lastRafNow = now;
       if (rafDt > 0 && rafDt < 1000) {
         rafIntervalEma = rafIntervalEma * 0.85 + rafDt * 0.15;
+      }
+      rafFrameCounter++;
+      const fpsElapsed = now - fpsWindowStartMs;
+      if (fpsElapsed >= 500) {
+        measuredFps = (rafFrameCounter * 1000) / fpsElapsed;
+        rafFrameCounter = 0;
+        fpsWindowStartMs = now;
       }
 
       if (!document.hidden) {
@@ -500,10 +551,32 @@ export const App: React.FC = () => {
         hud.updateAdaptivePolicy(rafIntervalEma, now);
 
         const t0 = performance.now();
-        scene.syncAndRender(frame, director.state.screenTarget);
+        const didRenderScene = scene.syncAndRender(frame, director.state.screenTarget);
         const t1 = performance.now();
-        hud.render(frame, metaRef.current, director.state, now);
+        const didRenderHud = hud.render(frame, metaRef.current, director.state, now);
         const t2 = performance.now();
+
+        if (didRenderScene) {
+          sceneMsEma = sceneMsEma * 0.8 + (t1 - t0) * 0.2;
+        }
+        if (didRenderHud) {
+          hudMsEma = hudMsEma * 0.8 + (t2 - t1) * 0.2;
+        }
+
+        // 2Hz 纯 DOM ref 更新真机性能角标，零 React setState 重渲染
+        if (perfBadgeVisibleRef.current && perfBadgeRef.current) {
+          const rInfo = scene.getRenderInfo();
+          lastPerfBadgeMs = syncPerfBadgeDom(
+            perfBadgeRef.current,
+            lastPerfBadgeMs,
+            now,
+            measuredFps,
+            rInfo.calls,
+            sceneMsEma,
+            hudMsEma,
+            500
+          );
+        }
 
         if (drawerOpenRef.current) {
           if (drawerTabRef.current === 'oscilloscope') {
@@ -600,6 +673,8 @@ export const App: React.FC = () => {
           reactRenderCount: renderCountRef.current,
           touchControlsVisible: touchVisibleRef.current,
           qualityTier: qualityTierRef.current,
+          perfBadgeVisible: perfBadgeVisibleRef.current,
+          renderInfo: scene.getRenderInfo(),
           isFullscreen: fullscreenRef.current,
           isPortrait: portraitRef.current,
           pilotCommand: pilotRef.current
@@ -938,6 +1013,18 @@ export const App: React.FC = () => {
             </button>
           </div>
         </header>
+
+        {/* 默认关闭的 2Hz 纯 DOM ref 性能监测角标（零 React 重渲染） */}
+        {perfBadgeVisible && (
+          <div
+            className="perf-badge mono-num"
+            data-testid="perf-badge"
+            ref={perfBadgeRef}
+            aria-live="off"
+          >
+            -- FPS · -- DC · 3D --ms · HUD --ms
+          </div>
+        )}
 
         {/* ==================== 飞行员底部极简刚需操作条（4 键克制布局，与双摇杆零遮挡） ==================== */}
         <div className="pilot-action-bar" data-testid="pilot-action-bar">
@@ -1402,6 +1489,14 @@ export const App: React.FC = () => {
                         onClick={handleToggleAudio}
                       >
                         机载声学：{audioEnabled ? '开' : '静音'}
+                      </button>
+                      <button
+                        type="button"
+                        className={`top-btn ${perfBadgeVisible ? 'is-cyan-active' : ''}`}
+                        data-testid="btn-toggle-perf-badge"
+                        onClick={() => setPerfBadgeVisible((v) => !v)}
+                      >
+                        性能角标：{perfBadgeVisible ? '开' : '关'}
                       </button>
                     </div>
                   </div>
