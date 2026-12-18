@@ -1179,6 +1179,23 @@ input[type='range'] {
     font-size: 9.5px;
   }
 
+  .perf-badge-bar {
+    top: max(34px, calc(env(safe-area-inset-top) + 29px));
+    left: max(8px, env(safe-area-inset-left));
+    gap: 4px;
+  }
+
+  .perf-badge {
+    padding: 1px 5px;
+    font-size: 8.5px;
+  }
+
+  .perf-bench-btn {
+    height: 17px;
+    padding: 0 5px;
+    font-size: 8.5px;
+  }
+
   .pilot-action-bar {
     bottom: max(8px, env(safe-area-inset-bottom));
     gap: 4px;

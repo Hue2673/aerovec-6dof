@@ -118,6 +118,7 @@ export interface SceneRenderInfo {
   readonly geometries: number;
   readonly textures: number;
   readonly drsScale: number;
+  readonly gpuMs: number | null;
 }
 
 export function resolveQualityProfile(
@@ -1129,6 +1130,10 @@ export class FlightScene {
   private readonly tmpScaleZero = new Vector3(0, 0, 0);
   private readonly tmpBuffet = { x: 0, y: 0 };
   private readonly smoothCamOffset = new Vector3(0, 5.2, 21);
+  private readonly benchPixelBuf = new Uint8Array(4);
+  private timerExt: { TIME_ELAPSED_EXT: number; GPU_DISJOINT_EXT: number } | null = null;
+  private pendingGpuQueries: WebGLQuery[] = [];
+  private gpuMsEma: number | null = null;
 
   private readonly lowZenith = new Color(0x0f2f5e);
   private readonly highZenith = new Color(0x051024);
@@ -1197,6 +1202,12 @@ export class FlightScene {
         renderer.domElement.addEventListener('webglcontextlost', this.onContextLostBound);
         renderer.domElement.addEventListener('webglcontextrestored', this.onContextRestoredBound);
         container.appendChild(renderer.domElement);
+        if (typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext) {
+          this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2') as {
+            TIME_ELAPSED_EXT: number;
+            GPU_DISJOINT_EXT: number;
+          } | null;
+        }
       }
     } catch {
       renderer = null;
@@ -1299,17 +1310,20 @@ export class FlightScene {
       triangles: info?.render.triangles ?? 0,
       geometries: info?.memory.geometries ?? 0,
       textures: info?.memory.textures ?? 0,
-      drsScale: this.drsScale
+      drsScale: this.drsScale,
+      gpuMs: this.gpuMsEma
     };
   }
 
   /**
-   * 绕过屏幕 60Hz VSync 限制的短时真机无锁压测（WebGL2 + HUD 同步 gl.finish 测真实硬件极限帧率）
+   * 绕过屏幕 60Hz VSync 限制的真机无锁压测：
+   * 每帧末尾执行 1x1 gl.readPixels 强制移动 TBDR GPU（Adreno/Mali）真实完成瓦片光栅化，
+   * 杜绝驱动合并丢弃连续 clear 帧导致的虚假高帧率。
    */
   public runUncappedBenchmark(
     onHudStep?: () => void,
-    durationMs = 450,
-    maxFrames = 120
+    durationMs = 360,
+    maxFrames = 60
   ): { fps: number; frames: number; msPerFrame: number } {
     if (!this.renderer) {
       return { fps: 0, frames: 0, msPerFrame: 0 };
@@ -1317,28 +1331,45 @@ export class FlightScene {
     const gl = this.renderer.getContext();
     this.renderer.render(this.scene, this.camera);
     if (onHudStep) onHudStep();
-    gl.finish();
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.benchPixelBuf);
 
     const t0 = performance.now();
     let frames = 0;
     while (frames < maxFrames) {
       this.renderer.render(this.scene, this.camera);
       if (onHudStep) onHudStep();
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, this.benchPixelBuf);
       frames++;
-      if (frames % 8 === 0) {
-        gl.finish();
-      }
       if (performance.now() - t0 >= durationMs) {
         break;
       }
     }
-    gl.finish();
     const elapsed = Math.max(0.1, performance.now() - t0);
     return {
       fps: (frames * 1000) / elapsed,
       frames,
       msPerFrame: elapsed / Math.max(1, frames)
     };
+  }
+
+  private pollGpuTimerQueries(gl: WebGL2RenderingContext): void {
+    const ext = this.timerExt;
+    if (!ext || this.pendingGpuQueries.length === 0) return;
+    const disjoint = gl.getParameter(ext.GPU_DISJOINT_EXT);
+    while (this.pendingGpuQueries.length > 0) {
+      const q = this.pendingGpuQueries[0]!;
+      const available = gl.getQueryParameter(q, gl.QUERY_RESULT_AVAILABLE);
+      if (!available) break;
+      this.pendingGpuQueries.shift();
+      if (!disjoint) {
+        const ns = Number(gl.getQueryParameter(q, gl.QUERY_RESULT));
+        if (Number.isFinite(ns) && ns > 0) {
+          const ms = ns / 1e6;
+          this.gpuMsEma = this.gpuMsEma === null ? ms : this.gpuMsEma * 0.7 + ms * 0.3;
+        }
+      }
+      gl.deleteQuery(q);
+    }
   }
 
   /** 根据主线程实测帧间隔 EMA 自动调节 DRS 像素倍率与低开销云层预算 */
@@ -1848,6 +1879,20 @@ export class FlightScene {
       }
     }
 
+    if (this.timerExt) {
+      const gl2 = this.renderer.getContext() as WebGL2RenderingContext;
+      this.pollGpuTimerQueries(gl2);
+      if (this.pendingGpuQueries.length < 4) {
+        const q = gl2.createQuery();
+        if (q) {
+          gl2.beginQuery(this.timerExt.TIME_ELAPSED_EXT, q);
+          this.renderer.render(this.scene, this.camera);
+          gl2.endQuery(this.timerExt.TIME_ELAPSED_EXT);
+          this.pendingGpuQueries.push(q);
+          return true;
+        }
+      }
+    }
     this.renderer.render(this.scene, this.camera);
     return true;
   }
@@ -1968,6 +2013,13 @@ export class FlightScene {
     disposeObjectTree(this.wingtipTrails[1].line);
 
     if (this.renderer) {
+      if (this.pendingGpuQueries.length > 0) {
+        const gl2 = this.renderer.getContext() as WebGL2RenderingContext;
+        for (const q of this.pendingGpuQueries) {
+          gl2.deleteQuery(q);
+        }
+        this.pendingGpuQueries = [];
+      }
       this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLostBound);
       this.renderer.domElement.removeEventListener('webglcontextrestored', this.onContextRestoredBound);
       this.renderer.dispose();

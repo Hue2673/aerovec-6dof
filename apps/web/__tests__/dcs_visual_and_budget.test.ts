@@ -217,16 +217,22 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
     expect(Math.hypot(out.x, out.y)).toBeLessThan(0.03);
   });
 
-  it('7. Performance badge updates at 2Hz directly via DOM ref with zero React re-renders and honest uncapped FPS estimation', () => {
-    // 60Hz VSync 满帧时按主线程单帧耗时推算无锁理论帧率；低于 55 FPS 时不虚报，直接返回实测帧率
-    expect(estimateUncappedFps(59.6, 1.24, 0.78)).toBe(495);
+  it('7. Performance badge updates at 2Hz directly via DOM ref with zero React re-renders and dynamic uncapped FPS tracking', () => {
+    // 60Hz VSync 满帧时实时动态推算无锁帧率（支持 GPU timer / 硬件校准倍率 / 主线程耗时），低于 55 FPS 不虚报
+    expect(estimateUncappedFps(59.6, 1.24, 0.78)).toBe(382);
+    expect(estimateUncappedFps(59.6, 2.5, 1.5)).toBe(217);
+    expect(estimateUncappedFps(59.6, 1.2, 0.8, 3.6)).toBe(250);
+    expect(estimateUncappedFps(59.6, 1.1, 0.9, null, 2.5)).toBe(200);
     expect(estimateUncappedFps(10.2, 4.3, 2.8)).toBe(10);
 
     expect(formatPerfBadgeText(59.6, 18, 1.24, 0.78)).toBe(
-      '60 FPS · 无锁估 ~495 · 18 DC · 3D 1.2ms · HUD 0.8ms'
+      '60 FPS · 无锁 ~382 · 18DC · 1.2+0.8ms'
     );
-    expect(formatPerfBadgeText(60, 18, 1.24, 0.78, 214.4)).toBe(
-      '60 FPS · 无锁实测 214 · 18 DC · 3D 1.2ms · HUD 0.8ms'
+    expect(formatPerfBadgeText(60, 18, 1.24, 0.78, { gpuMs: 3.6 })).toBe(
+      '60 FPS · 无锁 ~250 · 18DC · GPU 3.6ms'
+    );
+    expect(formatPerfBadgeText(60, 18, 1.24, 0.78, { activeBenchFps: 184.4 })).toBe(
+      '60 FPS · 实测 184 · 18DC · 1.2+0.8ms'
     );
 
     let writeCount = 0;
@@ -241,13 +247,14 @@ describe('DCS Visual Upgrade: Quality Budgets, Texture Disposal & Avionics Token
       }
     };
 
-    // 模拟 60Hz 主循环连续跑 2.05 秒（步长 16.67ms，共 123 帧），2Hz (500ms) 门控应仅触发 4 次直接 DOM 写入
+    // 模拟 60Hz 主循环连续跑 2.05 秒（步长 16.67ms，共 123 帧），2Hz (500ms) 门控应仅触发 4 次直接 DOM 写入且随单帧耗时动态变化
     let lastUpdate = 0;
     for (let i = 1; i <= 123; i++) {
       const nowMs = i * (1000 / 60);
-      lastUpdate = syncPerfBadgeDom(domRef, lastUpdate, nowMs, 60, 19, 1.4, 0.9, 500);
+      const dynamicSceneMs = i > 60 ? 2.4 : 1.2;
+      lastUpdate = syncPerfBadgeDom(domRef, lastUpdate, nowMs, 60, 19, dynamicSceneMs, 0.9, 500);
     }
     expect(writeCount).toBe(4);
-    expect(latestText).toBe('60 FPS · 无锁估 ~435 · 19 DC · 3D 1.4ms · HUD 0.9ms');
+    expect(latestText).toBe('60 FPS · 无锁 ~256 · 19DC · 2.4+0.9ms');
   });
 });
