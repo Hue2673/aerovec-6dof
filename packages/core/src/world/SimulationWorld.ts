@@ -568,6 +568,11 @@ interface FighterEntity {
   lastMach: number;
   lastDynamicPressurePa: number;
   lastFidelity: FidelityTag;
+  telemetryDirty: boolean;
+  tireStatesZero: boolean;
+  k1CacheValid: boolean;
+  k1CacheTimeSec: number;
+  k1CacheStepDtSec: number;
 }
 
 interface VehicleEntity {
@@ -670,6 +675,13 @@ interface VehicleEntity {
 
   // 统计与 CPA 追踪
   stepCount: number;
+  lastStateTimeSec: number;
+  telemetryDirty: boolean;
+  k1CacheValid: boolean;
+  k1CacheTimeSec: number;
+  k1CacheStepDtSec: number;
+  targetRef: TargetEntity | null;
+  carrierRef: FighterEntity | null;
   cpaReached: boolean;
   bestCpaDistanceM: number;
   lastRangeToTargetM: number;
@@ -758,6 +770,12 @@ export class SimulationWorld {
     };
     this.targets.set(opts.id, tgt);
     this.targetList.push(tgt);
+    for (let i = 0; i < this.vehicleList.length; i++) {
+      const veh = this.vehicleList[i]!;
+      if (veh.targetId === opts.id) {
+        veh.targetRef = tgt;
+      }
+    }
     return opts.id;
   }
 
@@ -1067,7 +1085,12 @@ export class SimulationWorld {
       lastAirspeedMS: vt,
       lastMach: opts.initialMach,
       lastDynamicPressurePa: 0.5 * atm.densityKgM3 * vt * vt,
-      lastFidelity: 'placeholder'
+      lastFidelity: 'placeholder',
+      telemetryDirty: false,
+      tireStatesZero: !initialGearCtrl.deployed,
+      k1CacheValid: false,
+      k1CacheTimeSec: Number.NaN,
+      k1CacheStepDtSec: Number.NaN
     };
     (entity.sixDofOptions as Mutable<SixDofStepOptions<FighterEntity>>).discreteCtx = entity;
 
@@ -1076,6 +1099,12 @@ export class SimulationWorld {
 
     this.fighters.set(opts.id, entity);
     this.fighterList.push(entity);
+    for (let i = 0; i < this.vehicleList.length; i++) {
+      const veh = this.vehicleList[i]!;
+      if (veh.carrierId === opts.id) {
+        veh.carrierRef = entity;
+      }
+    }
     return opts.id;
   }
 
@@ -1202,6 +1231,8 @@ export class SimulationWorld {
     // 挂载质量与外挂阻力生效
     carrier.massModel.setStoreAttached(opts.hardpointId, true);
     carrier.aero.setStoreAttached(opts.hardpointId, true);
+    carrier.k1CacheValid = false;
+    carrier.telemetryDirty = true;
 
     const veh = this.createVehicleEntity({
       id: opts.id,
@@ -1536,6 +1567,13 @@ export class SimulationWorld {
       },
       outDerivRef: null,
       stepCount: 0,
+      lastStateTimeSec: this.timeSec,
+      telemetryDirty: false,
+      k1CacheValid: false,
+      k1CacheTimeSec: Number.NaN,
+      k1CacheStepDtSec: Number.NaN,
+      targetRef: params.targetId ? (this.targets.get(params.targetId) ?? null) : null,
+      carrierRef: params.carrierId ? (this.fighters.get(params.carrierId) ?? null) : null,
       cpaReached: false,
       bestCpaDistanceM: Infinity,
       lastRangeToTargetM: Infinity,
@@ -1642,7 +1680,14 @@ export class SimulationWorld {
       }
     }
 
+    veh.lastStateTimeSec = this.timeSec;
+    veh.telemetryDirty = false;
+    veh.k1CacheValid = false;
+    veh.carrierRef = carrier;
+    veh.targetRef = veh.targetId ? (this.targets.get(veh.targetId) ?? null) : null;
     this.evaluateVehicleDerivative(this.timeSec, veh.state, veh.derivScratch, veh);
+    carrier.k1CacheValid = false;
+    carrier.telemetryDirty = true;
 
     return {
       vehicleId: veh.id,
@@ -1676,6 +1721,10 @@ export class SimulationWorld {
       throw new Error(`Fighter "${fighterId}" not found`);
     }
     f.gearControl = ctrl;
+    f.k1CacheValid = false;
+    if (ctrl.deployed) {
+      f.tireStatesZero = false;
+    }
   }
 
   public setFighterFcsOverride(fighterId: string, hook: FighterCustomFcsHook | null): void {
@@ -1698,12 +1747,51 @@ export class SimulationWorld {
     return this.targetList.map((t) => t.id);
   }
 
+  private ensureFighterTelemetryFresh(f: FighterEntity): void {
+    if (f.telemetryDirty) {
+      f.k1CacheValid = false;
+      this.evaluateFighterDerivative(f.lastStateTimeSec, f.state, f.derivScratch, f);
+      f.telemetryDirty = false;
+      f.k1CacheValid = true;
+      f.k1CacheTimeSec = f.lastStateTimeSec;
+      f.k1CacheStepDtSec = f.sixDofOptions.stepDtSec ?? 0;
+    }
+  }
+
+  private ensureVehicleTelemetryFresh(v: VehicleEntity): void {
+    if (v.telemetryDirty) {
+      v.k1CacheValid = false;
+      this.evaluateVehicleDerivative(v.lastStateTimeSec, v.state, v.derivScratch, v);
+      v.telemetryDirty = false;
+      v.k1CacheValid = true;
+      v.k1CacheTimeSec = v.lastStateTimeSec;
+      v.k1CacheStepDtSec = v.sixDofOptions.stepDtSec ?? 0;
+    }
+  }
+
+  private checkFighterTireStatesZero(f: FighterEntity): boolean {
+    const off = f.tireOffset;
+    const dim = f.gear.continuousStateDim;
+    for (let i = 0; i < dim; i++) {
+      const val = f.state[off + i]!;
+      if (val !== 0) {
+        if (Math.abs(val) < 1e-15) {
+          f.state[off + i] = 0;
+        } else {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   /**
    * 零堆分配读取战机实时扩展遥测视图（直接引用预分配缓冲区，供 Worker 60Hz 打包）。
    */
   public getFighterRuntimeView(fighterId: string): FighterRuntimeView {
     const f = this.fighters.get(fighterId);
     if (!f) throw new Error(`Fighter "${fighterId}" not found`);
+    this.ensureFighterTelemetryFresh(f);
     const mass = f.body.evaluateMass(f.state, f.massSnap);
     quatRotateBodyToNed(f.velNedTmp, f.state, f.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
 
@@ -1771,6 +1859,9 @@ export class SimulationWorld {
   public getVehicleRuntimeView(vehicleId: string): VehicleRuntimeView {
     const v = this.vehicles.get(vehicleId);
     if (!v) throw new Error(`Vehicle "${vehicleId}" not found`);
+    if (!v.mounted) {
+      this.ensureVehicleTelemetryFresh(v);
+    }
     const mass = v.body.evaluateMass(v.state, v.massSnap);
     quatRotateBodyToNed(v.velNedTmp, v.state, v.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
     const ay = v.specificForceBodyMS2[1]!;
@@ -1887,6 +1978,7 @@ export class SimulationWorld {
     const fighterSnaps: FighterEntitySnapshot[] = [];
     for (let i = 0; i < this.fighterList.length; i++) {
       const f = this.fighterList[i]!;
+      this.ensureFighterTelemetryFresh(f);
       const storesAttached: Record<string, boolean> = {};
       for (let s = 0; s < f.massModel.stores.length; s++) {
         const st = f.massModel.stores[s]!;
@@ -1948,6 +2040,9 @@ export class SimulationWorld {
     const vehicleSnaps: VehicleEntitySnapshot[] = [];
     for (let i = 0; i < this.vehicleList.length; i++) {
       const v = this.vehicleList[i]!;
+      if (!v.mounted) {
+        this.ensureVehicleTelemetryFresh(v);
+      }
       vehicleSnaps.push({
         id: v.id,
         mounted: v.mounted,
@@ -2035,6 +2130,64 @@ export class SimulationWorld {
       );
     }
 
+    // 原子预校验：在修改任何世界状态前完成全部实体与维度校验，失败时保持原世界完全未污染
+    for (let i = 0; i < snapshot.fighters.length; i++) {
+      const fs = snapshot.fighters[i]!;
+      const f = this.fighters.get(fs.id);
+      if (!f) {
+        throw new Error(`Fighter "${fs.id}" not found in SimulationWorld during importSnapshot`);
+      }
+      if (fs.state.length !== f.state.length) {
+        throw new Error(
+          `Fighter "${fs.id}" state length mismatch: expected ${f.state.length}, got ${fs.state.length}`
+        );
+      }
+      if (fs.discreteEngines.length !== f.discreteEngines.length) {
+        throw new Error(`Fighter "${fs.id}" engine count mismatch during importSnapshot`);
+      }
+      if (fs.zohNozzleCmds.length !== f.zohNozzleCmds.length) {
+        throw new Error(`Fighter "${fs.id}" nozzle command unit count mismatch during importSnapshot`);
+      }
+      for (let u = 0; u < f.zohNozzleCmds.length; u++) {
+        if (fs.zohNozzleCmds[u]!.length !== f.zohNozzleCmds[u]!.length) {
+          throw new Error(`Fighter "${fs.id}" nozzle axis count mismatch at unit ${u} during importSnapshot`);
+        }
+      }
+      if (fs.fcs.output.nozzleAngleCmdsRad.length !== f.fcs.output.nozzleAngleCmdsRad.length) {
+        throw new Error(`Fighter "${fs.id}" FCS nozzle unit count mismatch during importSnapshot`);
+      }
+      for (let u = 0; u < f.fcs.output.nozzleAngleCmdsRad.length; u++) {
+        if (fs.fcs.output.nozzleAngleCmdsRad[u]!.length !== f.fcs.output.nozzleAngleCmdsRad[u]!.length) {
+          throw new Error(`Fighter "${fs.id}" FCS nozzle axis count mismatch at unit ${u} during importSnapshot`);
+        }
+      }
+      if (fs.sensorBus.ring.length > 32 || fs.sensorBus.ringCount < 0 || fs.sensorBus.ringCount > 32) {
+        throw new Error(`Fighter "${fs.id}" sensorBus ring invalid during importSnapshot`);
+      }
+    }
+
+    for (let i = 0; i < snapshot.vehicles.length; i++) {
+      const vs = snapshot.vehicles[i]!;
+      const v = this.vehicles.get(vs.id);
+      if (!v) {
+        throw new Error(`Vehicle "${vs.id}" not found in SimulationWorld during importSnapshot`);
+      }
+      if (vs.state.length !== v.state.length) {
+        throw new Error(
+          `Vehicle "${vs.id}" state length mismatch: expected ${v.state.length}, got ${vs.state.length}`
+        );
+      }
+      if (vs.zohVaneCmds.length !== v.zohVaneCmds.length) {
+        throw new Error(`Vehicle "${vs.id}" jet vane count mismatch during importSnapshot`);
+      }
+      if (vs.autopilot.output.jetVaneCmdsRad.length !== v.autopilot.output.jetVaneCmdsRad.length) {
+        throw new Error(`Vehicle "${vs.id}" autopilot jet vane count mismatch during importSnapshot`);
+      }
+      if (vs.sensorBus.ring.length > 32 || vs.sensorBus.ringCount < 0 || vs.sensorBus.ringCount > 32) {
+        throw new Error(`Vehicle "${vs.id}" sensorBus ring invalid during importSnapshot`);
+      }
+    }
+
     this.timeSec = snapshot.timeSec;
     this.masterTickCount = snapshot.masterTickCount;
     this.prng.setState(snapshot.prng);
@@ -2066,15 +2219,7 @@ export class SimulationWorld {
     // 2. 恢复战机实体
     for (let i = 0; i < snapshot.fighters.length; i++) {
       const fs = snapshot.fighters[i]!;
-      const f = this.fighters.get(fs.id);
-      if (!f) {
-        throw new Error(`Fighter "${fs.id}" not found in SimulationWorld during importSnapshot`);
-      }
-      if (fs.state.length !== f.state.length) {
-        throw new Error(
-          `Fighter "${fs.id}" state length mismatch: expected ${f.state.length}, got ${fs.state.length}`
-        );
-      }
+      const f = this.fighters.get(fs.id)!;
       f.state.set(fs.state);
       for (const [storeId, attached] of Object.entries(fs.storesAttached)) {
         f.massModel.setStoreAttached(storeId, attached);
@@ -2082,10 +2227,8 @@ export class SimulationWorld {
       }
       f.pilotCommand = { ...fs.pilotCommand };
       f.gearControl = { ...fs.gearControl };
+      f.tireStatesZero = !f.gearControl.deployed && this.checkFighterTireStatesZero(f);
 
-      if (fs.discreteEngines.length !== f.discreteEngines.length) {
-        throw new Error(`Fighter "${fs.id}" engine count mismatch during importSnapshot`);
-      }
       for (let e = 0; e < f.discreteEngines.length; e++) {
         const dst = f.discreteEngines[e]!;
         const src = fs.discreteEngines[e]!;
@@ -2105,42 +2248,41 @@ export class SimulationWorld {
       f.zohDeltaACmd = fs.zohDeltaACmd;
       f.zohDeltaRCmd = fs.zohDeltaRCmd;
       f.zohThrottleCmd = fs.zohThrottleCmd;
+      f.stepCount = fs.stepCount;
+      f.fcsTickCounter = fs.fcsTickCounter;
+      f.lastStateTimeSec = fs.lastStateTimeSec ?? snapshot.timeSec;
+      f.fcs.importSnapshot(fs.fcs);
+      f.sensorBus.importSnapshot(fs.sensorBus);
+      f.sensorBus.readLastSampleInPlace(f.sensorSampleScratch);
+
+      // 立即刷新气动账本与起落架接触态（不推进状态与 PRNG），再还原快照中精确比力与角加速度缓存保证后续步逐位一致
+      f.k1CacheValid = false;
+      this.evaluateFighterDerivative(f.lastStateTimeSec, f.state, f.derivScratch, f);
       f.specificForceBodyMS2[0] = fs.specificForceBodyMS2[0];
       f.specificForceBodyMS2[1] = fs.specificForceBodyMS2[1];
       f.specificForceBodyMS2[2] = fs.specificForceBodyMS2[2];
       f.lastOmegaDotRadS2[0] = fs.lastOmegaDotRadS2[0];
       f.lastOmegaDotRadS2[1] = fs.lastOmegaDotRadS2[1];
       f.lastOmegaDotRadS2[2] = fs.lastOmegaDotRadS2[2];
-      f.stepCount = fs.stepCount;
-      f.fcsTickCounter = fs.fcsTickCounter;
-      f.lastStateTimeSec = fs.lastStateTimeSec ?? snapshot.timeSec;
       f.lastAlphaRad = fs.lastAlphaRad;
       f.lastBetaRad = fs.lastBetaRad;
       f.lastAirspeedMS = fs.lastAirspeedMS;
       f.lastMach = fs.lastMach;
       f.lastDynamicPressurePa = fs.lastDynamicPressurePa;
       f.lastFidelity = fs.lastFidelity;
-      f.fcs.importSnapshot(fs.fcs);
-      f.sensorBus.importSnapshot(fs.sensorBus);
-      f.sensorBus.readLastSampleInPlace(f.sensorSampleScratch);
+      f.telemetryDirty = false;
     }
 
     // 3. 恢复验证弹实体
     for (let i = 0; i < snapshot.vehicles.length; i++) {
       const vs = snapshot.vehicles[i]!;
-      const v = this.vehicles.get(vs.id);
-      if (!v) {
-        throw new Error(`Vehicle "${vs.id}" not found in SimulationWorld during importSnapshot`);
-      }
-      if (vs.state.length !== v.state.length) {
-        throw new Error(
-          `Vehicle "${vs.id}" state length mismatch: expected ${v.state.length}, got ${vs.state.length}`
-        );
-      }
+      const v = this.vehicles.get(vs.id)!;
       v.mounted = vs.mounted;
       v.carrierId = vs.carrierId;
       v.hardpointId = vs.hardpointId;
       v.targetId = vs.targetId;
+      v.targetRef = vs.targetId ? (this.targets.get(vs.targetId) ?? null) : null;
+      v.carrierRef = vs.carrierId ? (this.fighters.get(vs.carrierId) ?? null) : null;
       v.guidanceMode = vs.guidanceMode;
       v.ignited = vs.ignited;
       v.releaseTimeSec = vs.releaseTimeSec;
@@ -2173,6 +2315,23 @@ export class SimulationWorld {
       v.prevTgtVelNedMS[0] = vs.prevTgtVelNedMS[0];
       v.prevTgtVelNedMS[1] = vs.prevTgtVelNedMS[1];
       v.prevTgtVelNedMS[2] = vs.prevTgtVelNedMS[2];
+      v.stepCount = vs.stepCount;
+      v.lastStateTimeSec = snapshot.timeSec;
+      v.cpaReached = vs.cpaReached;
+      v.bestCpaDistanceM = vs.bestCpaDistanceM === null ? Infinity : vs.bestCpaDistanceM;
+      v.lastRangeToTargetM = vs.lastRangeToTargetM === null ? Infinity : vs.lastRangeToTargetM;
+      v.prevClosingSpeedMS = vs.prevClosingSpeedMS;
+      v.hadClosingApproach = vs.hadClosingApproach;
+      v.autopilot.importSnapshot(vs.autopilot);
+      v.guidance.importSnapshot(vs.guidance);
+      v.tracker.importSnapshot(vs.tracker);
+      v.sensorBus.importSnapshot(vs.sensorBus);
+      v.sensorBus.readLastSampleInPlace(v.sensorSampleScratch);
+
+      v.k1CacheValid = false;
+      if (!v.mounted) {
+        this.evaluateVehicleDerivative(v.lastStateTimeSec, v.state, v.derivScratch, v);
+      }
       v.specificForceBodyMS2[0] = vs.specificForceBodyMS2[0];
       v.specificForceBodyMS2[1] = vs.specificForceBodyMS2[1];
       v.specificForceBodyMS2[2] = vs.specificForceBodyMS2[2];
@@ -2180,12 +2339,6 @@ export class SimulationWorld {
       v.lastOmegaDotRadS2[1] = vs.lastOmegaDotRadS2[1];
       v.lastOmegaDotRadS2[2] = vs.lastOmegaDotRadS2[2];
       v.rocketRes.thrustN = vs.lastRocketThrustN;
-      v.stepCount = vs.stepCount;
-      v.cpaReached = vs.cpaReached;
-      v.bestCpaDistanceM = vs.bestCpaDistanceM === null ? Infinity : vs.bestCpaDistanceM;
-      v.lastRangeToTargetM = vs.lastRangeToTargetM === null ? Infinity : vs.lastRangeToTargetM;
-      v.prevClosingSpeedMS = vs.prevClosingSpeedMS;
-      v.hadClosingApproach = vs.hadClosingApproach;
       v.lastMotorBurning = vs.lastMotorBurning;
       v.lastBackPressureDeltaN = vs.lastBackPressureDeltaN;
       v.lastJetVaneForceNormN = vs.lastJetVaneForceNormN;
@@ -2194,17 +2347,14 @@ export class SimulationWorld {
       v.lastSpeedMS = vs.lastSpeedMS;
       v.lastMach = vs.lastMach;
       v.lastDynamicPressurePa = vs.lastDynamicPressurePa;
-      v.autopilot.importSnapshot(vs.autopilot);
-      v.guidance.importSnapshot(vs.guidance);
-      v.tracker.importSnapshot(vs.tracker);
-      v.sensorBus.importSnapshot(vs.sensorBus);
-      v.sensorBus.readLastSampleInPlace(v.sensorSampleScratch);
+      v.telemetryDirty = false;
     }
   }
 
   public getFighterTelemetry(fighterId: string): FighterTelemetry {
     const f = this.fighters.get(fighterId);
     if (!f) throw new Error(`Fighter "${fighterId}" not found`);
+    this.ensureFighterTelemetryFresh(f);
     const mass = f.body.evaluateMass(f.state, f.massSnap);
     quatRotateBodyToNed(f.velNedTmp, f.state, f.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
     return {
@@ -2243,6 +2393,9 @@ export class SimulationWorld {
   public getVehicleTelemetry(vehicleId: string): VehicleTelemetry {
     const v = this.vehicles.get(vehicleId);
     if (!v) throw new Error(`Vehicle "${vehicleId}" not found`);
+    if (!v.mounted) {
+      this.ensureVehicleTelemetryFresh(v);
+    }
     const mass = v.body.evaluateMass(v.state, v.massSnap);
     quatRotateBodyToNed(v.velNedTmp, v.state, v.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
     const ay = v.specificForceBodyMS2[1]!;
@@ -2295,19 +2448,17 @@ export class SimulationWorld {
     const dtMaster = this.masterDtSec;
     const tStart = this.timeSec;
 
-    // 1. 记录目标步初位置/速度并推进目标 400Hz（索引遍历零迭代器分配）
+    // 1. 记录目标步初位置/速度并推进目标 400Hz（直接引用零 Map 查找）
     for (let i = 0; i < this.vehicleList.length; i++) {
       const veh = this.vehicleList[i]!;
-      if (!veh.mounted && veh.targetId) {
-        const tgt = this.targets.get(veh.targetId);
-        if (tgt) {
-          veh.prevTgtPosNedM[0] = tgt.posNedM[0]!;
-          veh.prevTgtPosNedM[1] = tgt.posNedM[1]!;
-          veh.prevTgtPosNedM[2] = tgt.posNedM[2]!;
-          veh.prevTgtVelNedMS[0] = tgt.velNedMS[0]!;
-          veh.prevTgtVelNedMS[1] = tgt.velNedMS[1]!;
-          veh.prevTgtVelNedMS[2] = tgt.velNedMS[2]!;
-        }
+      const tgt = veh.targetRef;
+      if (!veh.mounted && tgt) {
+        veh.prevTgtPosNedM[0] = tgt.posNedM[0]!;
+        veh.prevTgtPosNedM[1] = tgt.posNedM[1]!;
+        veh.prevTgtPosNedM[2] = tgt.posNedM[2]!;
+        veh.prevTgtVelNedMS[0] = tgt.velNedMS[0]!;
+        veh.prevTgtVelNedMS[1] = tgt.velNedMS[1]!;
+        veh.prevTgtVelNedMS[2] = tgt.velNedMS[2]!;
       }
     }
 
@@ -2364,14 +2515,20 @@ export class SimulationWorld {
     const u = state[STATE_IDX_VEL]!;
     const v = state[STATE_IDX_VEL + 1]!;
     const w = state[STATE_IDX_VEL + 2]!;
-    const rawV = Math.hypot(u, v, w);
+    const rawV = Math.sqrt(u * u + v * v + w * w);
 
-    // 叠加连续 Dryden 湍流阵风
-    evaluateDrydenGustBody(f.gustBodyTmp, state, rawV, this.drydenConfig, 0, f.drydenOffset);
-    const ua = u - f.gustBodyTmp[0]!;
-    const va = v - f.gustBodyTmp[1]!;
-    const wa = w - f.gustBodyTmp[2]!;
-    const airspeed = Math.hypot(ua, va, wa);
+    // 叠加连续 Dryden 湍流阵风（未开启时跳过计算）
+    let ua = u;
+    let va = v;
+    let wa = w;
+    let airspeed = rawV;
+    if (this.drydenConfig.enabled) {
+      evaluateDrydenGustBody(f.gustBodyTmp, state, rawV, this.drydenConfig, 0, f.drydenOffset);
+      ua = u - f.gustBodyTmp[0]!;
+      va = v - f.gustBodyTmp[1]!;
+      wa = w - f.gustBodyTmp[2]!;
+      airspeed = Math.sqrt(ua * ua + va * va + wa * wa);
+    }
     const alpha = Math.atan2(wa, Math.max(Math.abs(ua), 1e-6) * (ua >= 0 ? 1 : -1));
     const beta = Math.asin(clampValue(va / Math.max(airspeed, 1e-6), -1, 1));
     const mach = airspeed / atm.speedOfSoundMS;
@@ -2390,7 +2547,9 @@ export class SimulationWorld {
     f.aeroIn.deltaARad = state[f.surfActOffset + 1]!;
     f.aeroIn.deltaRRad = state[f.surfActOffset + 2]!;
     f.aeroIn.powerOn = true;
-    f.aeroIn.cgM.set(mass.cgM);
+    f.aeroIn.cgM[0] = mass.cgM[0]!;
+    f.aeroIn.cgM[1] = mass.cgM[1]!;
+    f.aeroIn.cgM[2] = mass.cgM[2]!;
 
     f.aero.evaluate(f.aeroIn, f.ledger);
     vec3Add(outLoads.forceBodyN, outLoads.forceBodyN, f.ledger.forceBodyN);
@@ -2441,8 +2600,8 @@ export class SimulationWorld {
       }
     }
 
-    // 起落架（仅在未禁用接地时评估）
-    if (!this.disableGroundContact) {
+    // 起落架（未禁用接地，且处于展开态或仍有未衰减完的轮胎态时才评估；收起且全零态跳过与原衰减方程逐位等价）
+    if (!this.disableGroundContact && (f.gearControl.deployed || !f.tireStatesZero)) {
       f.gear.evaluateInPlace(
         state,
         mass,
@@ -2453,6 +2612,8 @@ export class SimulationWorld {
         f.tireOffset
       );
       accumulateGearToSixDofLoads(f.gearOut, outLoads);
+    } else if (f.gearOut.contactCount !== 0) {
+      f.gearOut.contactCount = 0;
     }
 
     // 记录非重力比力 F_total / m 与遥测缓存
@@ -2475,11 +2636,26 @@ export class SimulationWorld {
     f: FighterEntity
   ): void => {
     outDeriv.fill(0);
-    f.outDerivRef = outDeriv;
-    f.body.computeDerivative(t, state, outDeriv, f.sixDofOptions);
-    f.lastOmegaDotRadS2[0] = outDeriv[STATE_IDX_OMEGA]!;
-    f.lastOmegaDotRadS2[1] = outDeriv[STATE_IDX_OMEGA + 1]!;
-    f.lastOmegaDotRadS2[2] = outDeriv[STATE_IDX_OMEGA + 2]!;
+    if (
+      f.k1CacheValid &&
+      state === f.state &&
+      t === f.k1CacheTimeSec &&
+      (f.sixDofOptions.stepDtSec ?? 0) === f.k1CacheStepDtSec
+    ) {
+      // 复用刚完成的步初 6-DOF + 气动 + 推进 + 起落架导数切片（逐位等价），避免 RK4 k1 重复全量求值
+      f.k1CacheValid = false;
+      const bodyAndTireDim = f.spoolOffset;
+      const cached = f.derivScratch;
+      for (let i = 0; i < bodyAndTireDim; i++) {
+        outDeriv[i] = cached[i]!;
+      }
+    } else {
+      f.outDerivRef = outDeriv;
+      f.body.computeDerivative(t, state, outDeriv, f.sixDofOptions);
+      f.lastOmegaDotRadS2[0] = outDeriv[STATE_IDX_OMEGA]!;
+      f.lastOmegaDotRadS2[1] = outDeriv[STATE_IDX_OMEGA + 1]!;
+      f.lastOmegaDotRadS2[2] = outDeriv[STATE_IDX_OMEGA + 2]!;
+    }
 
     // 涡扇连续 Spool 导数
     for (let i = 0; i < f.units.length; i++) {
@@ -2522,17 +2698,19 @@ export class SimulationWorld {
       }
     }
 
-    // Dryden 5 态连续滤波导数
-    evaluateDrydenDerivative(
-      outDeriv,
-      state,
-      f.zohDrydenNoise,
-      f.lastAirspeedMS,
-      this.drydenConfig,
-      f.drydenOffset,
-      f.drydenOffset,
-      0
-    );
+    // Dryden 5 态连续滤波导数（未启用时导数恒为 0，直接跳过）
+    if (this.drydenConfig.enabled) {
+      evaluateDrydenDerivative(
+        outDeriv,
+        state,
+        f.zohDrydenNoise,
+        f.lastAirspeedMS,
+        this.drydenConfig,
+        f.drydenOffset,
+        f.drydenOffset,
+        0
+      );
+    }
   };
 
   private readonly postStepFighter = (
@@ -2546,8 +2724,11 @@ export class SimulationWorld {
     for (let i = 0; i < nVar; i++) {
       if (state[STATE_IDX_VAR_MASS + i]! < 0) state[STATE_IDX_VAR_MASS + i] = 0;
     }
-    if (!this.disableGroundContact) {
+    if (!this.disableGroundContact && (f.gearControl.deployed || !f.tireStatesZero)) {
       f.gear.postStepProject(state, f.tireOffset);
+      if (!f.gearControl.deployed) {
+        f.tireStatesZero = this.checkFighterTireStatesZero(f);
+      }
     }
     for (let i = 0; i < f.units.length; i++) {
       state[f.spoolOffset + i] = clampValue(state[f.spoolOffset + i]!, 0, 1);
@@ -2567,8 +2748,11 @@ export class SimulationWorld {
 
   private stepFighter200Hz(f: FighterEntity, tStart: number, dtBase: number): void {
     // 1. 离散 100Hz 传感器总线采样与飞控更新（每 2 个 200Hz 步执行 1 次并 ZOH，零堆分配）
+    let cachedMass: MassSnapshot | null = null;
     if (f.fcsTickCounter % 2 === 0) {
+      this.ensureFighterTelemetryFresh(f);
       const mass = f.body.evaluateMass(f.state, f.massSnap);
+      cachedMass = mass;
       quatRotateBodyToNed(f.velNedTmp, f.state, f.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
 
       const sIn = f.sensorInputScratch;
@@ -2663,22 +2847,29 @@ export class SimulationWorld {
     }
     const hasFuel = totalFuelLeft > 1e-3;
     for (let i = 0; i < f.units.length; i++) {
+      const ds = f.discreteEngines[i]!;
+      const prevThrottle = ds.throttleCmd;
+      const prevAb = ds.afterburnerLit;
+      const prevFuel = ds.hasFuel;
       f.units[i]!.engine.updateDiscreteState(
-        f.discreteEngines[i]!,
+        ds,
         f.zohThrottleCmd,
         f.state[f.spoolOffset + i]!,
         dtBase,
         hasFuel
       );
+      if (ds.throttleCmd !== prevThrottle || ds.afterburnerLit !== prevAb || ds.hasFuel !== prevFuel) {
+        f.k1CacheValid = false;
+      }
     }
 
     sampleDrydenNoiseZOH(f.zohDrydenNoise, this.prng, dtBase, this.drydenConfig.enabled);
 
-    // 3. 接地子步判定（固定 N × 200Hz 耦合积分，步内 ZOH）
+    // 3. 接地子步判定（固定 N × 200Hz 耦合积分，步内 ZOH；起落架收起时跳过多余 evaluateMass）
     let nSub = 1;
-    if (!this.disableGroundContact) {
-      const mass = f.body.evaluateMass(f.state, f.massSnap);
-      if (f.gear.shouldUseContactSubsteps(f.state, mass, dtBase, f.gearControl.deployed)) {
+    if (!this.disableGroundContact && f.gearControl.deployed) {
+      const mass = cachedMass ?? f.body.evaluateMass(f.state, f.massSnap);
+      if (f.gear.shouldUseContactSubsteps(f.state, mass, dtBase, true)) {
         nSub = f.gear.substepsOnContact;
       }
     }
@@ -2706,9 +2897,10 @@ export class SimulationWorld {
       }
     }
 
-    // 步末用最终状态刷新一次比力与遥测账本（避免保留 RK4 k4 中间试算态）
-    this.evaluateFighterDerivative(tStart + dtBase, f.state, f.derivScratch, f);
+    // 惰性标记步末遥测脏位：仅在下次 100Hz 传感器采样或外部视图/快照读取时刷新，省去奇数拍多余第 5 次全量导数求值
     f.lastStateTimeSec = tStart + dtBase;
+    f.telemetryDirty = true;
+    f.k1CacheValid = false;
     f.stepCount++;
   }
 
@@ -2727,14 +2919,20 @@ export class SimulationWorld {
     const u = state[STATE_IDX_VEL]!;
     const vv = state[STATE_IDX_VEL + 1]!;
     const w = state[STATE_IDX_VEL + 2]!;
-    const rawV = Math.hypot(u, vv, w);
+    const rawV = Math.sqrt(u * u + vv * vv + w * w);
 
-    // 连续 Dryden 阵风叠加
-    evaluateDrydenGustBody(v.gustBodyTmp, state, rawV, this.drydenConfig, 0, v.drydenOffset);
-    const ua = u - v.gustBodyTmp[0]!;
-    const va = vv - v.gustBodyTmp[1]!;
-    const wa = w - v.gustBodyTmp[2]!;
-    const airspeed = Math.hypot(ua, va, wa);
+    // 连续 Dryden 阵风叠加（未开启时跳过）
+    let ua = u;
+    let va = vv;
+    let wa = w;
+    let airspeed = rawV;
+    if (this.drydenConfig.enabled) {
+      evaluateDrydenGustBody(v.gustBodyTmp, state, rawV, this.drydenConfig, 0, v.drydenOffset);
+      ua = u - v.gustBodyTmp[0]!;
+      va = vv - v.gustBodyTmp[1]!;
+      wa = w - v.gustBodyTmp[2]!;
+      airspeed = Math.sqrt(ua * ua + va * va + wa * wa);
+    }
     const alpha = Math.atan2(wa, Math.max(Math.abs(ua), 1e-6) * (ua >= 0 ? 1 : -1));
     const beta = Math.asin(clampValue(va / Math.max(airspeed, 1e-6), -1, 1));
     const mach = airspeed / atm.speedOfSoundMS;
@@ -2764,7 +2962,9 @@ export class SimulationWorld {
     v.aeroIn.deltaRRad = state[v.finActOffset + 1]!;
     v.aeroIn.deltaARad = state[v.finActOffset + 2]!;
     v.aeroIn.powerOn = v.rocketRes.isBurning;
-    v.aeroIn.cgM.set(mass.cgM);
+    v.aeroIn.cgM[0] = mass.cgM[0]!;
+    v.aeroIn.cgM[1] = mass.cgM[1]!;
+    v.aeroIn.cgM[2] = mass.cgM[2]!;
 
     v.aero.evaluate(v.aeroIn, v.ledger);
     vec3Add(outLoads.forceBodyN, outLoads.forceBodyN, v.ledger.forceBodyN);
@@ -2815,11 +3015,26 @@ export class SimulationWorld {
     v: VehicleEntity
   ): void => {
     outDeriv.fill(0);
-    v.outDerivRef = outDeriv;
-    v.body.computeDerivative(t, state, outDeriv, v.sixDofOptions);
-    v.lastOmegaDotRadS2[0] = outDeriv[STATE_IDX_OMEGA]!;
-    v.lastOmegaDotRadS2[1] = outDeriv[STATE_IDX_OMEGA + 1]!;
-    v.lastOmegaDotRadS2[2] = outDeriv[STATE_IDX_OMEGA + 2]!;
+    if (
+      v.k1CacheValid &&
+      state === v.state &&
+      t === v.k1CacheTimeSec &&
+      (v.sixDofOptions.stepDtSec ?? 0) === v.k1CacheStepDtSec
+    ) {
+      // 复用刚完成的步初 6-DOF + 气动 + 固推 + 燃气舵导数切片（逐位等价），消除 RK4 k1 重复全量求值
+      v.k1CacheValid = false;
+      const bodyDim = v.body.stateDim;
+      const cached = v.derivScratch;
+      for (let i = 0; i < bodyDim; i++) {
+        outDeriv[i] = cached[i]!;
+      }
+    } else {
+      v.outDerivRef = outDeriv;
+      v.body.computeDerivative(t, state, outDeriv, v.sixDofOptions);
+      v.lastOmegaDotRadS2[0] = outDeriv[STATE_IDX_OMEGA]!;
+      v.lastOmegaDotRadS2[1] = outDeriv[STATE_IDX_OMEGA + 1]!;
+      v.lastOmegaDotRadS2[2] = outDeriv[STATE_IDX_OMEGA + 2]!;
+    }
 
     // 尾翼连续一阶作动器导数
     if (v.finContinuousFlags[0]) {
@@ -2855,17 +3070,19 @@ export class SimulationWorld {
       }
     }
 
-    // Dryden 5 态连续滤波导数
-    evaluateDrydenDerivative(
-      outDeriv,
-      state,
-      v.zohDrydenNoise,
-      v.lastSpeedMS,
-      this.drydenConfig,
-      v.drydenOffset,
-      v.drydenOffset,
-      0
-    );
+    // Dryden 5 态连续滤波导数（未启用时跳过）
+    if (this.drydenConfig.enabled) {
+      evaluateDrydenDerivative(
+        outDeriv,
+        state,
+        v.zohDrydenNoise,
+        v.lastSpeedMS,
+        this.drydenConfig,
+        v.drydenOffset,
+        v.drydenOffset,
+        0
+      );
+    }
   };
 
   private readonly postStepVehicle = (
@@ -2896,6 +3113,7 @@ export class SimulationWorld {
 
     // 1. 每 2 主拍（200Hz = 0.005s）离散通过 SensorBus 采样并更新制导与三回路自驾，步内严格 ZOH（零堆分配）
     if (v.stepCount % 2 === 0) {
+      this.ensureVehicleTelemetryFresh(v);
       const mass = v.body.evaluateMass(v.state, v.massSnap);
       v.inertiaDiagTmp[0] = mass.inertia[0]!;
       v.inertiaDiagTmp[1] = mass.inertia[4]!;
@@ -2913,33 +3131,29 @@ export class SimulationWorld {
       const sample = v.sensorBus.sampleInPlace(sIn, v.sensorSampleScratch);
 
       let accelCmd: VehicleAutopilotAccelCommand;
+      const tgt = v.targetRef;
       if (v.manualAccelCmd) {
         accelCmd = v.manualAccelCmd;
-      } else if (v.targetId) {
-        const tgt = this.targets.get(v.targetId);
-        if (tgt) {
-          const meas = v.tracker.measureInPlace(
-            sample.posNedM,
-            sample.velNedMS,
-            sample.quat,
-            tgt.posNedM,
-            tgt.velNedMS,
-            tStart,
-            this.prng,
-            v.trackerMeasScratch
-          );
-          const gIn = v.guidanceInputScratch;
-          gIn.timeSinceLaunchSec = Math.max(0, tStart - v.releaseTimeSec);
-          gIn.guidanceActive = tStart >= v.guidanceInhibitUntilSec - 1e-12;
-          gIn.selfPosNedM = sample.posNedM;
-          gIn.selfVelNedMS = sample.velNedMS;
-          gIn.selfQuat = sample.quat;
-          gIn.tracker = meas;
-          gIn.targetAccelEstNedMS2 = tgt.accelNedMS2;
-          accelCmd = v.guidance.computeInPlace(gIn);
-        } else {
-          accelCmd = v.zeroAccelCmd;
-        }
+      } else if (tgt) {
+        const meas = v.tracker.measureInPlace(
+          sample.posNedM,
+          sample.velNedMS,
+          sample.quat,
+          tgt.posNedM,
+          tgt.velNedMS,
+          tStart,
+          this.prng,
+          v.trackerMeasScratch
+        );
+        const gIn = v.guidanceInputScratch;
+        gIn.timeSinceLaunchSec = Math.max(0, tStart - v.releaseTimeSec);
+        gIn.guidanceActive = tStart >= v.guidanceInhibitUntilSec - 1e-12;
+        gIn.selfPosNedM = sample.posNedM;
+        gIn.selfVelNedMS = sample.velNedMS;
+        gIn.selfQuat = sample.quat;
+        gIn.tracker = meas;
+        gIn.targetAccelEstNedMS2 = tgt.accelNedMS2;
+        accelCmd = v.guidance.computeInPlace(gIn);
       } else {
         accelCmd = v.zeroAccelCmd;
       }
@@ -2976,7 +3190,7 @@ export class SimulationWorld {
     // 滑轨约束阶段：按发射体相对载机挂点的真实轴向速度与位移精确积分滑轨行程，并施加离轨前滑轨姿态/角速率/横向约束
     const railLengthM = v.vehicleAsset.launchDynamics.railLengthM;
     if (v.onRail && railLengthM > 0) {
-      const carrier = v.carrierId ? this.fighters.get(v.carrierId) : undefined;
+      const carrier = v.carrierRef;
       if (carrier) {
         const carrierMass = carrier.body.evaluateMass(carrier.state, carrier.massSnap);
         vec3Sub(v.railArmTmp, v.railHardpointPosM, carrierMass.cgM);
@@ -3033,6 +3247,7 @@ export class SimulationWorld {
           v.onRail = false;
         }
       } else {
+        this.evaluateVehicleDerivative(tStart + dt, v.state, v.derivScratch, v);
         const accelAxial = Math.max(0, v.specificForceBodyMS2[0]!);
         const vNext = v.railRelSpeedMS + accelAxial * dt;
         v.railDistanceTravelledM += 0.5 * (v.railRelSpeedMS + vNext) * dt;
@@ -3079,55 +3294,56 @@ export class SimulationWorld {
       }
     }
 
-    // 步末刷新最终状态遥测账本
-    this.evaluateVehicleDerivative(tStart + dt, v.state, v.derivScratch, v);
+    // 惰性标记步末遥测脏位：仅在下次 200Hz 传感器采样或外部视图/快照读取时刷新，消除奇数拍多余第 5 次全量导数求值
+    v.lastStateTimeSec = tStart + dt;
+    v.telemetryDirty = true;
+    v.k1CacheValid = false;
     v.stepCount++;
 
     // 4. 步内精确三次 Hermite CPA 结算（若绑定了目标，零堆分配）
-    if (v.targetId && !v.cpaReached) {
-      const tgt = this.targets.get(v.targetId);
-      if (tgt) {
-        quatRotateBodyToNed(v.velNedTmp, v.state, v.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
+    const cpaTgt = v.targetRef;
+    if (cpaTgt && !v.cpaReached) {
+      const tgt = cpaTgt;
+      quatRotateBodyToNed(v.velNedTmp, v.state, v.state, 0, STATE_IDX_QUAT, STATE_IDX_VEL);
 
-        vec3Sub(v.relPos0Tmp, v.prevPosNedM, v.prevTgtPosNedM);
-        vec3Sub(v.relVel0Tmp, v.prevVelNedMS, v.prevTgtVelNedMS);
+      vec3Sub(v.relPos0Tmp, v.prevPosNedM, v.prevTgtPosNedM);
+      vec3Sub(v.relVel0Tmp, v.prevVelNedMS, v.prevTgtVelNedMS);
 
-        v.relPos1Tmp[0] = v.state[STATE_IDX_POS]! - tgt.posNedM[0]!;
-        v.relPos1Tmp[1] = v.state[STATE_IDX_POS + 1]! - tgt.posNedM[1]!;
-        v.relPos1Tmp[2] = v.state[STATE_IDX_POS + 2]! - tgt.posNedM[2]!;
-        vec3Sub(v.relVel1Tmp, v.velNedTmp, tgt.velNedMS);
+      v.relPos1Tmp[0] = v.state[STATE_IDX_POS]! - tgt.posNedM[0]!;
+      v.relPos1Tmp[1] = v.state[STATE_IDX_POS + 1]! - tgt.posNedM[1]!;
+      v.relPos1Tmp[2] = v.state[STATE_IDX_POS + 2]! - tgt.posNedM[2]!;
+      vec3Sub(v.relVel1Tmp, v.velNedTmp, tgt.velNedMS);
 
-        const cpa = solveCubicHermiteCPAInPlace(
-          v.relPos0Tmp,
-          v.relVel0Tmp,
-          v.relPos1Tmp,
-          v.relVel1Tmp,
-          dt,
-          v.cpaScratch
-        );
+      const cpa = solveCubicHermiteCPAInPlace(
+        v.relPos0Tmp,
+        v.relVel0Tmp,
+        v.relPos1Tmp,
+        v.relVel1Tmp,
+        dt,
+        v.cpaScratch
+      );
 
-        if (cpa.distanceM < v.bestCpaDistanceM) {
-          v.bestCpaDistanceM = cpa.distanceM;
-        }
-
-        const range1 = vec3Norm(v.relPos1Tmp);
-        v.lastRangeToTargetM = range1;
-
-        // 接近速度 Vc = -(r · v_r) / R
-        const vc1 = range1 > 1e-6 ? -vec3Dot(v.relPos1Tmp, v.relVel1Tmp) / range1 : 0;
-        if (vc1 > 20) {
-          v.hadClosingApproach = true;
-        }
-        // 当曾经处于接近状态且现在经过最近点开始远离（Vc <= 0 或距离开始回升且小于 200m）判定抵达 CPA
-        if (
-          v.hadClosingApproach &&
-          ((v.prevClosingSpeedMS > 0 && vc1 <= 0) ||
-            (cpa.tOffsetSec < dt && cpa.tOffsetSec > 0 && range1 < 200 && range1 > cpa.distanceM + 0.05))
-        ) {
-          v.cpaReached = true;
-        }
-        v.prevClosingSpeedMS = vc1;
+      if (cpa.distanceM < v.bestCpaDistanceM) {
+        v.bestCpaDistanceM = cpa.distanceM;
       }
+
+      const range1 = vec3Norm(v.relPos1Tmp);
+      v.lastRangeToTargetM = range1;
+
+      // 接近速度 Vc = -(r · v_r) / R
+      const vc1 = range1 > 1e-6 ? -vec3Dot(v.relPos1Tmp, v.relVel1Tmp) / range1 : 0;
+      if (vc1 > 20) {
+        v.hadClosingApproach = true;
+      }
+      // 当曾经处于接近状态且现在经过最近点开始远离（Vc <= 0 或距离开始回升且小于 200m）判定抵达 CPA
+      if (
+        v.hadClosingApproach &&
+        ((v.prevClosingSpeedMS > 0 && vc1 <= 0) ||
+          (cpa.tOffsetSec < dt && cpa.tOffsetSec > 0 && range1 < 200 && range1 > cpa.distanceM + 0.05))
+      ) {
+        v.cpaReached = true;
+      }
+      v.prevClosingSpeedMS = vc1;
     }
   }
 }

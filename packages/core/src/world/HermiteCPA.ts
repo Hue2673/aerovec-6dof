@@ -167,17 +167,57 @@ export function solveCubicHermiteCPAInPlace(
 
   // 1. 端点检查
   let bestS = 0;
-  let bestDistSq = evalHermiteDistSq(0, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
-  const d1 = evalHermiteDistSq(1, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
+  let bestDistSq = c0x * c0x + c0y * c0y + c0z * c0z;
+  const p1x = pRel1[0]!;
+  const p1y = pRel1[1]!;
+  const p1z = pRel1[2]!;
+  const d1 = p1x * p1x + p1y * p1y + p1z * p1z;
   if (d1 < bestDistSq) {
     bestDistSq = d1;
     bestS = 1;
   }
 
+  // 1.5 严格数学单调快筛（零近似）：
+  // 设 p(s) = c0 + Δp(s), p'(s) = c1 + Δv(s)，在 s ∈ [0, 1] 上有精确上界：
+  //   ||Δp(s)|| <= ||c1|| + ||c2|| + ||c3|| = rP，||Δv(s)|| <= 2||c2|| + 3||c3|| = rV
+  // 故 |g(s) - g(0)| <= ||c0||*rV + rP*||c1|| + rP*rV。
+  // 当 |g(0)| 严格大于该上界时，g(s) 在 [0, 1] 上绝无零点，全局极小值必在端点 s=0 或 s=1。
+  const g0 = c0x * c1x + c0y * c1y + c0z * c1z;
+  const normC0 = Math.sqrt(c0x * c0x + c0y * c0y + c0z * c0z);
+  const normC1 = Math.sqrt(c1x * c1x + c1y * c1y + c1z * c1z);
+  const normC2 = Math.sqrt(c2x * c2x + c2y * c2y + c2z * c2z);
+  const normC3 = Math.sqrt(c3x * c3x + c3y * c3y + c3z * c3z);
+  const rP = normC1 + normC2 + normC3;
+  const rV = 2 * normC2 + 3 * normC3;
+  const maxGDev = normC0 * rV + rP * normC1 + rP * rV;
+
+  if (Number.isFinite(maxGDev) && Math.abs(g0) > maxGDev) {
+    if (bestS === 0) {
+      out.tOffsetSec = 0;
+      out.distanceM = normC0;
+      out.relativePosM[0] = c0x;
+      out.relativePosM[1] = c0y;
+      out.relativePosM[2] = c0z;
+      out.relativeVelMS[0] = vRel0[0]!;
+      out.relativeVelMS[1] = vRel0[1]!;
+      out.relativeVelMS[2] = vRel0[2]!;
+    } else {
+      out.tOffsetSec = dtSec;
+      out.distanceM = Math.sqrt(Math.max(0, d1));
+      out.relativePosM[0] = p1x;
+      out.relativePosM[1] = p1y;
+      out.relativePosM[2] = p1z;
+      out.relativeVelMS[0] = vRel1[0]!;
+      out.relativeVelMS[1] = vRel1[1]!;
+      out.relativeVelMS[2] = vRel1[2]!;
+    }
+    return out;
+  }
+
   // 2. 16 区间扫描 g(s) 的负-正过零点（所有局部极小值），并以牛顿-二分混合精化至 1e-14
   const SAMPLES = 16;
   let sPrev = 0;
-  let gPrev = evalHermiteG(0, c0x, c0y, c0z, c1x, c1y, c1z, c2x, c2y, c2z, c3x, c3y, c3z);
+  let gPrev = g0;
 
   for (let i = 1; i <= SAMPLES; i++) {
     const sCur = i / SAMPLES;

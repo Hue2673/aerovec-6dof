@@ -1,0 +1,269 @@
+import type { FighterFcsMode } from '@aerovec/core/fcs';
+
+export type AirframeKind = 'f16' | 'fa18_harv' | 'su35';
+export type VehicleKind = 'sr_tvc' | 'mr_glide';
+
+export type ScenarioId =
+  | 'f16_combat_cruise'
+  | 'f16_runway_takeoff'
+  | 'f16_supersonic_dash'
+  | 'fa18_harv_poststall'
+  | 'su35_canted_tvc';
+
+export interface ScenarioVehicleSpec {
+  readonly id: string;
+  readonly kind: VehicleKind;
+  readonly label: string;
+  readonly hardpointId: string;
+  readonly targetId?: string;
+  readonly guidanceMode: 'direct_apn' | 'loft_then_apn';
+}
+
+export interface ScenarioDescriptor {
+  readonly id: ScenarioId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly description: string;
+  readonly airframeKind: AirframeKind;
+  readonly airframeLabel: string;
+  readonly defaultMode: FighterFcsMode;
+  readonly initialMach: number;
+  readonly initialAltitudeM: number;
+  readonly initialThrottle?: number;
+  readonly initialGearDeployed: boolean;
+  readonly autoTrim: boolean;
+  readonly disableGroundContact: boolean;
+  readonly vehicles: readonly ScenarioVehicleSpec[];
+  readonly targets: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly initialPosNedM: readonly [number, number, number];
+    readonly initialVelNedMS: readonly [number, number, number];
+    readonly accelNedMS2?: readonly [number, number, number];
+  }[];
+  readonly fidelityNote: string;
+}
+
+export interface ScenarioRuntimeMeta {
+  readonly scenarioId: ScenarioId;
+  readonly scenarioIndex: number;
+  readonly airframeKind: AirframeKind;
+  readonly airframeName: string;
+  readonly fighterId: string;
+  readonly engineCount: number;
+  readonly nozzleAxisCount: number;
+  readonly hardpointCount: number;
+  readonly vehicleIds: readonly string[];
+  readonly vehicleKinds: readonly VehicleKind[];
+  readonly vehicleLabels: readonly string[];
+  readonly targetIds: readonly string[];
+  readonly initialThrottle: number;
+  readonly initialGearDeployed: boolean;
+  readonly defaultMode: FighterFcsMode;
+  readonly provenanceAssetCount: number;
+}
+
+export const ALL_SCENARIOS: readonly ScenarioDescriptor[] = [
+  {
+    id: 'f16_combat_cruise',
+    name: 'F-16C 亚声速巡航与近距弹发射',
+    shortName: 'F-16 巡航挂弹',
+    description: 'NASA TP-1538 风洞核心区（Ma 0.48 / 3000m），翼尖挂 2 枚近距燃气舵验证弹，推满油门可跨入合成超声速层。',
+    airframeKind: 'f16',
+    airframeLabel: 'F-16A/C (AVEN)',
+    defaultMode: 'normal',
+    initialMach: 0.48,
+    initialAltitudeM: 3000,
+    initialGearDeployed: false,
+    autoTrim: true,
+    disableGroundContact: false,
+    vehicles: [
+      {
+        id: 'sr_left',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 左翼尖',
+        hardpointId: 'wingtip_left',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      },
+      {
+        id: 'sr_right',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 右翼尖',
+        hardpointId: 'wingtip_right',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      }
+    ],
+    targets: [
+      {
+        id: 'tgt_1',
+        label: '空中靶机 Alpha',
+        initialPosNedM: [4200, 380, -3150],
+        initialVelNedMS: [175, -18, 0]
+      }
+    ],
+    fidelityNote: 'wind_tunnel (M<=0.6) -> synthetic_extension (M>0.6)'
+  },
+  {
+    id: 'f16_runway_takeoff',
+    name: 'F-16C 跑道起飞（800Hz 接地子步）',
+    shortName: 'F-16 跑道起飞',
+    description: '主轮与前轮静置跑道（z=0），开启松弛长度+刷毛轮胎与 McCormick 地面效应；推满油门滑跑拉杆离地。',
+    airframeKind: 'f16',
+    airframeLabel: 'F-16A/C (AVEN)',
+    defaultMode: 'normal',
+    initialMach: 0.0,
+    initialAltitudeM: 1.92,
+    initialThrottle: 0.0,
+    initialGearDeployed: true,
+    autoTrim: false,
+    disableGroundContact: false,
+    vehicles: [
+      {
+        id: 'sr_left',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 左翼尖',
+        hardpointId: 'wingtip_left',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      },
+      {
+        id: 'sr_right',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 右翼尖',
+        hardpointId: 'wingtip_right',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      }
+    ],
+    targets: [
+      {
+        id: 'tgt_1',
+        label: '空域校准靶标',
+        initialPosNedM: [6500, 0, -1800],
+        initialVelNedMS: [140, 0, 0]
+      }
+    ],
+    fidelityNote: 'wind_tunnel (NASA TP-1538) + IGE + 800Hz gear'
+  },
+  {
+    id: 'f16_supersonic_dash',
+    name: 'F-16C 跨/超声速合成扩展层冲刺',
+    shortName: 'F-16 超声速',
+    description: '海拔 5000m / Ma 1.15，直接处于三维超声速合成扩展层，用于验证 HUD 合成数据徽标与跨声速阻尼。',
+    airframeKind: 'f16',
+    airframeLabel: 'F-16A/C (AVEN)',
+    defaultMode: 'normal',
+    initialMach: 1.15,
+    initialAltitudeM: 5000,
+    initialGearDeployed: false,
+    autoTrim: true,
+    disableGroundContact: false,
+    vehicles: [
+      {
+        id: 'sr_left',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 左翼尖',
+        hardpointId: 'wingtip_left',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      },
+      {
+        id: 'sr_right',
+        kind: 'sr_tvc',
+        label: 'SR-TVC 右翼尖',
+        hardpointId: 'wingtip_right',
+        targetId: 'tgt_1',
+        guidanceMode: 'direct_apn'
+      }
+    ],
+    targets: [
+      {
+        id: 'tgt_1',
+        label: '高速靶机 Bravo',
+        initialPosNedM: [6200, -450, -5200],
+        initialVelNedMS: [260, 12, 0]
+      }
+    ],
+    fidelityNote: 'synthetic_extension (M in [0.55, 2.0])'
+  },
+  {
+    id: 'fa18_harv_poststall',
+    name: 'F/A-18 HARV 过失速大迎角矢量演示',
+    shortName: 'HARV 过失速',
+    description: 'NASA TM-107601 构型 + 双发全向偏流片 TVCS（示意气动表），默认进入 post_stall 模式体验 70° 大迎角机动。',
+    airframeKind: 'fa18_harv',
+    airframeLabel: 'F/A-18 HARV (TVCS)',
+    defaultMode: 'post_stall',
+    initialMach: 0.36,
+    initialAltitudeM: 3200,
+    initialGearDeployed: false,
+    autoTrim: true,
+    disableGroundContact: true,
+    vehicles: [],
+    targets: [
+      {
+        id: 'tgt_1',
+        label: '机动参考标',
+        initialPosNedM: [3000, 500, -3200],
+        initialVelNedMS: [110, 0, 0]
+      }
+    ],
+    fidelityNote: 'illustrative (Option A) + NASA TM-107601 TVCS'
+  },
+  {
+    id: 'su35_canted_tvc',
+    name: 'Su-35 外倾 32° 双矢量 + 中距高抛弹',
+    shortName: 'Su-35 32°矢量',
+    description: '双发镜向外倾 32° 单平面矢量喷口（秩-2 控制分配）与中距双推力高抛滑翔验证弹（示意模型）。',
+    airframeKind: 'su35',
+    airframeLabel: 'Su-35S (32° Canted)',
+    defaultMode: 'normal',
+    initialMach: 0.58,
+    initialAltitudeM: 4500,
+    initialGearDeployed: false,
+    autoTrim: true,
+    disableGroundContact: false,
+    vehicles: [
+      {
+        id: 'mr_left',
+        kind: 'mr_glide',
+        label: 'MR-Glide 左外挂',
+        hardpointId: 'pylon_left_outboard',
+        targetId: 'tgt_1',
+        guidanceMode: 'loft_then_apn'
+      },
+      {
+        id: 'mr_right',
+        kind: 'mr_glide',
+        label: 'MR-Glide 右外挂',
+        hardpointId: 'pylon_right_outboard',
+        targetId: 'tgt_1',
+        guidanceMode: 'loft_then_apn'
+      }
+    ],
+    targets: [
+      {
+        id: 'tgt_1',
+        label: '远距靶机 Charlie',
+        initialPosNedM: [14500, 900, -5800],
+        initialVelNedMS: [210, -25, 0]
+      }
+    ],
+    fidelityNote: 'illustrative (32° canted rank-2 TVC + MR loft)'
+  }
+];
+
+export const SCENARIO_MAP: Readonly<Record<ScenarioId, ScenarioDescriptor>> = {
+  f16_combat_cruise: ALL_SCENARIOS[0]!,
+  f16_runway_takeoff: ALL_SCENARIOS[1]!,
+  f16_supersonic_dash: ALL_SCENARIOS[2]!,
+  fa18_harv_poststall: ALL_SCENARIOS[3]!,
+  su35_canted_tvc: ALL_SCENARIOS[4]!
+};
+
+export function getScenarioIndex(id: ScenarioId): number {
+  const idx = ALL_SCENARIOS.findIndex((s) => s.id === id);
+  return idx >= 0 ? idx : 0;
+}

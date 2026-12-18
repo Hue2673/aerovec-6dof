@@ -1,8 +1,12 @@
 import type { GearControlInput } from '@aerovec/core';
 import type { FighterPilotCommand } from '@aerovec/core/fcs';
 import type { SimulationWorldSnapshot } from '@aerovec/core/world';
-import type { ScenarioId, ScenarioRuntimeMeta } from '../scenarios/assetCatalog.js';
-import type { MainToWorkerMessage, WorkerToMainMessage } from './simProtocol.js';
+import type { ScenarioId, ScenarioRuntimeMeta } from '../scenarios/scenarioCatalog.js';
+import type {
+  MainToWorkerMessage,
+  RestoredSessionState,
+  WorkerToMainMessage
+} from './simProtocol.js';
 
 export interface WorkerLike {
   onmessage: ((ev: { data: WorkerToMainMessage }) => void) | null;
@@ -33,7 +37,8 @@ export interface SimClientCallbacks {
   readonly onReady?: (
     meta: ScenarioRuntimeMeta,
     restoredFromSnapshot: boolean,
-    restoredSimTimeSec: number
+    restoredSimTimeSec: number,
+    restoredState?: RestoredSessionState
   ) => void;
   readonly onTelemetry?: (frame: Float64Array) => void;
   readonly onSnapshot?: (simTimeSec: number) => void;
@@ -61,6 +66,8 @@ export interface ScenarioLaunchConfig {
   readonly noisySensors?: boolean;
 }
 
+const MAX_CONSECUTIVE_BOOT_RETRIES = 3;
+
 function createDefaultWorker(): WorkerLike {
   return new Worker(new URL('./simWorker.ts', import.meta.url), {
     type: 'module'
@@ -69,9 +76,10 @@ function createDefaultWorker(): WorkerLike {
 
 /**
  * 主线程仿真客户端：
- * 1. 管理 Transferable ArrayBuffer 零拷贝乒乓双缓冲归还；
- * 2. 监听 document.visibilitychange：切后台立即暂停累加器与看门狗，回前台清零时间差；
- * 3. 心跳看门狗检测 Worker 死循环超时后立即 worker.terminate() 杀掉线程，
+ * 1. 管理 Transferable ArrayBuffer 零拷贝乒乓双缓冲归还与 WeakMap 视图复用；
+ * 2. 使用递增 sessionId 彻底隔离跨场景在途陈旧消息，防止切场景竞态串帧；
+ * 3. 监听 document.visibilitychange：切后台立即暂停累加器与看门狗，回前台清零时间差；
+ * 4. 心跳看门狗检测 Worker 死循环超时（含重建期启动超时防死锁）后立即 terminate 杀掉线程，
  *    自动重建新 Worker、按场景清单重建实体并调用 importSnapshot() 恢复最近 1Hz 现场、回退内置标杆飞控。
  */
 export class SimClient {
@@ -86,8 +94,10 @@ export class SimClient {
   // 当前主线程持有的乒乓缓冲（下帧到来时将上一帧缓冲零拷贝归还给 Worker）
   private currentBuffer: ArrayBuffer | null = null;
   private currentView: Float64Array | null = null;
+  private readonly viewCache = new WeakMap<ArrayBuffer, Float64Array>();
 
   // 场景与控制状态缓存（用于看门狗重建后无缝恢复）
+  private sessionId = 0;
   private launchConfig: ScenarioLaunchConfig = {
     scenarioId: 'f16_combat_cruise',
     seed: 202604,
@@ -105,13 +115,15 @@ export class SimClient {
   private hidden = false;
   private customFcsActive = false;
 
-  // 看门狗心跳状态
+  // 看门狗心跳与启动防死锁状态
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pingSeq = 0;
   private pendingPingId: number | null = null;
   private pendingPingSentAtMs = 0;
   private lastPongAtMs = 0;
   private recoveryInProgress = false;
+  private recoveryStartedAtMs = 0;
+  private consecutiveBootFailures = 0;
   private pendingWatchdogRecovery = false;
   private watchdogRecoveryCount = 0;
   private alertSeq = 0;
@@ -166,6 +178,7 @@ export class SimClient {
   }
 
   public startScenario(config: ScenarioLaunchConfig): void {
+    this.sessionId++;
     this.launchConfig = {
       scenarioId: config.scenarioId,
       seed: config.seed ?? 202604,
@@ -180,9 +193,22 @@ export class SimClient {
     this.customFcsActive = false;
     this.paused = false;
 
-    if (!this.worker) {
+    const wasRecovering = this.recoveryInProgress;
+    this.recoveryInProgress = false;
+    this.recoveryStartedAtMs = 0;
+    this.pendingWatchdogRecovery = false;
+    this.consecutiveBootFailures = 0;
+
+    if (!this.worker || wasRecovering) {
       this.spawnWorker(false);
     } else {
+      // 将当前持有的缓冲先归还并清空旧视图，避免新场景就绪前读取旧场景陈旧帧
+      if (this.currentBuffer) {
+        const prev = this.currentBuffer;
+        this.currentBuffer = null;
+        this.currentView = null;
+        this.post({ type: 'recycleBuffer', buffer: prev }, [prev]);
+      }
       this.sendInit(false);
     }
   }
@@ -254,6 +280,15 @@ export class SimClient {
     this.currentView = null;
   }
 
+  private getOrCreateView(buf: ArrayBuffer): Float64Array {
+    let view = this.viewCache.get(buf);
+    if (!view) {
+      view = new Float64Array(buf);
+      this.viewCache.set(buf, view);
+    }
+    return view;
+  }
+
   private emitAlert(level: SimAlert['level'], title: string, message: string): void {
     this.alertSeq++;
     this.callbacks.onAlert?.({
@@ -314,6 +349,7 @@ export class SimClient {
     this.post(
       {
         type: 'init',
+        sessionId: this.sessionId,
         scenarioId: this.launchConfig.scenarioId,
         seed: this.launchConfig.seed,
         enableDryden: this.launchConfig.enableDryden,
@@ -335,13 +371,40 @@ export class SimClient {
   private handleWorkerMessage(msg: WorkerToMainMessage): void {
     if (!msg || typeof msg !== 'object') return;
 
+    // 过滤跨场景切换前在途的陈旧会话消息（pong 无 sessionId，始终放行）
+    if (
+      msg.type !== 'pong' &&
+      msg.sessionId !== undefined &&
+      msg.sessionId !== this.sessionId
+    ) {
+      if (msg.type === 'telemetry' && msg.buffer instanceof ArrayBuffer) {
+        this.post({ type: 'recycleBuffer', buffer: msg.buffer }, [msg.buffer]);
+      }
+      return;
+    }
+
     switch (msg.type) {
       case 'ready': {
         this.latestMeta = msg.meta;
         this.recoveryInProgress = false;
+        this.recoveryStartedAtMs = 0;
+        this.consecutiveBootFailures = 0;
         this.pendingPingId = null;
         this.lastPongAtMs = performance.now();
-        this.callbacks.onReady?.(msg.meta, msg.restoredFromSnapshot, msg.restoredSimTimeSec);
+        if (msg.restoredFromSnapshot && msg.restoredState) {
+          if (msg.restoredState.pilotCommand) {
+            this.lastPilotCommand = { ...msg.restoredState.pilotCommand };
+          }
+          if (msg.restoredState.gearControl) {
+            this.lastGearControl = { ...msg.restoredState.gearControl };
+          }
+        }
+        this.callbacks.onReady?.(
+          msg.meta,
+          msg.restoredFromSnapshot,
+          msg.restoredSimTimeSec,
+          msg.restoredState
+        );
         if (this.pendingWatchdogRecovery) {
           this.pendingWatchdogRecovery = false;
           this.callbacks.onWatchdogRecovered?.({
@@ -355,7 +418,7 @@ export class SimClient {
         const incoming = msg.buffer;
         const prev = this.currentBuffer;
         this.currentBuffer = incoming;
-        this.currentView = new Float64Array(incoming);
+        this.currentView = this.getOrCreateView(incoming);
         // 零拷贝将上一帧缓冲乒乓归还给 Worker
         if (prev && prev !== incoming) {
           this.post({ type: 'recycleBuffer', buffer: prev }, [prev]);
@@ -432,9 +495,29 @@ export class SimClient {
   }
 
   private tickWatchdog(): void {
-    if (this.disposed || !this.worker || this.hidden || this.recoveryInProgress) return;
+    if (this.disposed || !this.worker || this.hidden) return;
 
     const now = performance.now();
+    // 防止新拉起的恢复 Worker 在 ready 前卡死导致看门狗永久锁死
+    if (this.recoveryInProgress) {
+      const bootTimeoutMs = Math.max(this.watchdogTimeoutMs * 2, 250);
+      if (now - this.recoveryStartedAtMs >= bootTimeoutMs) {
+        if (this.consecutiveBootFailures < MAX_CONSECUTIVE_BOOT_RETRIES) {
+          this.consecutiveBootFailures++;
+          this.recoveryInProgress = false;
+          this.triggerWatchdogRecovery('恢复 Worker 启动超时，自动降级重试');
+        } else {
+          this.recoveryInProgress = false;
+          this.emitAlert(
+            'error',
+            'Worker 连续启动失败',
+            '重建仿真线程多次超时，请点击“重置”重新初始化场景。'
+          );
+        }
+      }
+      return;
+    }
+
     if (this.pendingPingId !== null) {
       const elapsed = now - this.pendingPingSentAtMs;
       if (elapsed >= this.watchdogTimeoutMs) {
@@ -457,6 +540,7 @@ export class SimClient {
   public triggerWatchdogRecovery(reason: string): void {
     if (this.disposed || this.recoveryInProgress) return;
     this.recoveryInProgress = true;
+    this.recoveryStartedAtMs = performance.now();
     this.pendingWatchdogRecovery = true;
     this.watchdogRecoveryCount++;
     this.customFcsActive = false;

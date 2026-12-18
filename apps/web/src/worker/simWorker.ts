@@ -1,6 +1,11 @@
 /// <reference lib="webworker" />
 
-import type { FighterRuntimeView, SimulationWorld, TargetRuntimeView, VehicleRuntimeView } from '@aerovec/core/world';
+import type {
+  FighterRuntimeView,
+  SimulationWorld,
+  TargetRuntimeView,
+  VehicleRuntimeView
+} from '@aerovec/core/world';
 import {
   buildWorldForScenario,
   type ScenarioId,
@@ -11,6 +16,7 @@ import {
   packTelemetryFrame,
   TELEMETRY_FRAME_BYTES,
   type MainToWorkerMessage,
+  type RestoredSessionState,
   type WorkerToMainMessage
 } from './simProtocol.js';
 
@@ -25,6 +31,7 @@ const SNAPSHOT_INTERVAL_SIM_SEC = 1.0;
 
 let world: SimulationWorld | null = null;
 let currentMeta: ScenarioRuntimeMeta | null = null;
+let currentSessionId = 0;
 let paused = false;
 let hidden = false;
 let timeScale = 1.0;
@@ -42,15 +49,38 @@ let simSpeedRatio = 1.0;
 
 let timerHandle: ReturnType<typeof setInterval> | null = null;
 
-// 双缓冲 Transferable 池（初始 2 块，主线程读取后乒乓归还）
+// 双缓冲 Transferable 池（初始 2 块，主线程读取后乒乓归还）与零 GC 视图缓存
 let bufferPool: ArrayBuffer[] = [
   new ArrayBuffer(TELEMETRY_FRAME_BYTES),
   new ArrayBuffer(TELEMETRY_FRAME_BYTES)
 ];
+const viewCache = new WeakMap<ArrayBuffer, Float64Array>();
 
-// 预分配视图列表避免 60Hz 热路径堆分配
+function getFrameView(buf: ArrayBuffer): Float64Array {
+  let view = viewCache.get(buf);
+  if (!view) {
+    view = new Float64Array(buf);
+    viewCache.set(buf, view);
+  }
+  return view;
+}
+
+// 预分配视图列表与帧头草稿对象，彻底消除 60Hz 热路径堆分配
 const vehicleViewsScratch: VehicleRuntimeView[] = [];
 const targetViewsScratch: TargetRuntimeView[] = [];
+const headerScratch = {
+  seq: 0,
+  timeSec: 0,
+  simSpeedRatio: 1,
+  paused: false,
+  protectiveSlowMo: false,
+  physMsPerSimSec: 25,
+  customFcsActive: false,
+  scenarioIndex: 0,
+  wallTimeMs: 0,
+  lastBatchTicks: 0,
+  lastBatchMs: 0
+};
 
 function postMsg(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
   if (transfer && transfer.length > 0) {
@@ -63,12 +93,16 @@ function postMsg(msg: WorkerToMainMessage, transfer?: Transferable[]): void {
 function emitSnapshotNow(): void {
   if (!world) return;
   lastSnapshotSimSec = world.timeSec;
-  // 序列化为 UTF-8 ArrayBuffer 零拷贝转移至主线程，彻底消除主线程 1 Hz 结构化克隆开销与 GC
+  // 直接转移 textEncoder.encode() 底层完整 ArrayBuffer（零冗余 .slice 拷贝），彻底消除主线程结构化克隆开销
   const encoded = textEncoder.encode(JSON.stringify(world.exportSnapshot()));
-  const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
+  const buf =
+    encoded.byteOffset === 0 && encoded.byteLength === encoded.buffer.byteLength
+      ? encoded.buffer
+      : encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength);
   postMsg(
     {
       type: 'snapshot',
+      sessionId: currentSessionId,
       snapshotJson: buf,
       simTimeSec: world.timeSec
     },
@@ -97,28 +131,27 @@ function emitTelemetryNow(wallNowMs: number): void {
   }
 
   frameSeq++;
-  const view = new Float64Array(buf);
+  headerScratch.seq = frameSeq;
+  headerScratch.timeSec = world.timeSec;
+  headerScratch.simSpeedRatio = paused ? 0 : simSpeedRatio;
+  headerScratch.paused = paused;
+  headerScratch.protectiveSlowMo = protectiveSlowMo;
+  headerScratch.physMsPerSimSec = physMsPerSimSecEma;
+  headerScratch.customFcsActive = customFcsActive;
+  headerScratch.scenarioIndex = currentMeta.scenarioIndex;
+  headerScratch.wallTimeMs = wallNowMs;
+  headerScratch.lastBatchTicks = lastBatchTicks;
+  headerScratch.lastBatchMs = lastBatchMs;
+
   packTelemetryFrame(
-    view,
-    {
-      seq: frameSeq,
-      timeSec: world.timeSec,
-      simSpeedRatio: paused ? 0 : simSpeedRatio,
-      paused,
-      protectiveSlowMo,
-      physMsPerSimSec: physMsPerSimSecEma,
-      customFcsActive,
-      scenarioIndex: currentMeta.scenarioIndex,
-      wallTimeMs: wallNowMs,
-      lastBatchTicks,
-      lastBatchMs
-    },
+    getFrameView(buf),
+    headerScratch,
     fighterView,
     vehicleViewsScratch,
     targetViewsScratch
   );
 
-  postMsg({ type: 'telemetry', buffer: buf }, [buf]);
+  postMsg({ type: 'telemetry', sessionId: currentSessionId, buffer: buf }, [buf]);
 }
 
 function stepLoop(): void {
@@ -128,18 +161,10 @@ function stepLoop(): void {
     return;
   }
 
-  if (hidden) {
+  if (hidden || paused) {
+    // 后台或暂停期间停止 60Hz 空发遥测帧，降低移动设备待机功耗与主线程唤醒
     lastWallMs = now;
     accumulatorSec = 0;
-    return;
-  }
-
-  if (paused) {
-    lastWallMs = now;
-    accumulatorSec = 0;
-    protectiveSlowMo = false;
-    simSpeedRatio = 0;
-    emitTelemetryNow(now);
     return;
   }
 
@@ -172,7 +197,7 @@ function stepLoop(): void {
     physMsPerSimSecEma = physMsPerSimSecEma * 0.85 + instantMsPerSimSec * 0.15;
   }
 
-  // 若仍积压超过 2 个主拍，说明当前设备算力不足，自动进入保护性慢放并清零积压防螺旋卡死
+  // 若仍积压超过 2.5 个主拍，说明当前设备算力不足，自动进入保护性慢放并清零积压防螺旋卡死
   if (accumulatorSec > dtMaster * 2.5) {
     protectiveSlowMo = true;
     simSpeedRatio = dtWallSec > 1e-4 ? (ticks * dtMaster) / dtWallSec : 0;
@@ -206,6 +231,7 @@ function handleInit(msg: Extract<MainToWorkerMessage, { type: 'init' }>): void {
 
   world = built.world;
   currentMeta = built.meta;
+  currentSessionId = msg.sessionId ?? 0;
   customFcsActive = false;
   paused = msg.paused ?? false;
   timeScale = msg.timeScale ?? 1.0;
@@ -216,13 +242,16 @@ function handleInit(msg: Extract<MainToWorkerMessage, { type: 'init' }>): void {
   frameSeq = 0;
   physMsPerSimSecEma = 25;
 
-  // 重置双缓冲池（避免旧会话异常丢失缓冲）
-  bufferPool = [
-    new ArrayBuffer(TELEMETRY_FRAME_BYTES),
-    new ArrayBuffer(TELEMETRY_FRAME_BYTES)
-  ];
+  // 仅当缓冲池为空时补足 2 块，避免同 Worker 重切场景时与主线程归还的旧缓冲叠加膨胀
+  while (bufferPool.length < 2) {
+    bufferPool.push(new ArrayBuffer(TELEMETRY_FRAME_BYTES));
+  }
+  if (bufferPool.length > 2) {
+    bufferPool.length = 2;
+  }
 
   let restoredFromSnapshot = false;
+  let restoredState: RestoredSessionState | undefined;
   const incomingSnap =
     msg.snapshot ??
     (msg.snapshotJson
@@ -235,9 +264,19 @@ function handleInit(msg: Extract<MainToWorkerMessage, { type: 'init' }>): void {
     try {
       world.importSnapshot(incomingSnap);
       restoredFromSnapshot = true;
+      const fighterSnap = incomingSnap.fighters.find((f) => f.id === currentMeta!.fighterId);
+      const releasedVehicleIds = incomingSnap.vehicles
+        .filter((v) => !v.mounted)
+        .map((v) => v.id);
+      restoredState = {
+        releasedVehicleIds,
+        pilotCommand: fighterSnap?.pilotCommand,
+        gearControl: fighterSnap?.gearControl
+      };
     } catch (err) {
       postMsg({
         type: 'statusNotice',
+        sessionId: currentSessionId,
         level: 'warn',
         text: `快照恢复校验失败，已重置当前场景：${err instanceof Error ? err.message : String(err)}`
       });
@@ -255,10 +294,12 @@ function handleInit(msg: Extract<MainToWorkerMessage, { type: 'init' }>): void {
 
   postMsg({
     type: 'ready',
+    sessionId: currentSessionId,
     scenarioId: currentMeta.scenarioId,
     restoredFromSnapshot,
     restoredSimTimeSec: world.timeSec,
-    meta: currentMeta
+    meta: currentMeta,
+    restoredState
   });
 
   emitSnapshotNow();
@@ -277,7 +318,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
     }
     case 'recycleBuffer': {
       if (msg.buffer instanceof ArrayBuffer && msg.buffer.byteLength === TELEMETRY_FRAME_BYTES) {
-        if (bufferPool.length < 3) {
+        if (bufferPool.length < 2) {
           bufferPool.push(msg.buffer);
         }
       }
@@ -286,12 +327,18 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
     case 'setPilotCommand': {
       if (world && currentMeta) {
         world.setFighterPilotCommand(currentMeta.fighterId, msg.command);
+        if (paused) {
+          emitTelemetryNow(performance.now());
+        }
       }
       break;
     }
     case 'setGearControl': {
       if (world && currentMeta) {
         world.setFighterGearControl(currentMeta.fighterId, msg.control);
+        if (paused) {
+          emitTelemetryNow(performance.now());
+        }
       }
       break;
     }
@@ -299,6 +346,10 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
       paused = msg.paused;
       lastWallMs = performance.now();
       accumulatorSec = 0;
+      if (paused) {
+        protectiveSlowMo = false;
+        simSpeedRatio = 0;
+      }
       emitTelemetryNow(lastWallMs);
       break;
     }
@@ -330,6 +381,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
       if (!targetVehId) {
         postMsg({
           type: 'statusNotice',
+          sessionId: currentSessionId,
           level: 'warn',
           text: '当前载机无剩余挂载验证弹可发射。'
         });
@@ -339,6 +391,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
         const res = world.releaseVehicle(targetVehId);
         postMsg({
           type: 'vehicleReleased',
+          sessionId: currentSessionId,
           vehicleId: res.vehicleId,
           releaseTimeSec: res.releaseTimeSec
         });
@@ -347,6 +400,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
       } catch (err) {
         postMsg({
           type: 'statusNotice',
+          sessionId: currentSessionId,
           level: 'warn',
           text: `发射失败：${err instanceof Error ? err.message : String(err)}`
         });
@@ -356,22 +410,27 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
     case 'hotReloadFcs': {
       if (!world || !currentMeta) break;
       const fighterId = currentMeta.fighterId;
+      const sid = currentSessionId;
       const compiled = compileSandboxedFcs(msg.code, (runtimeErr) => {
-        if (world) {
+        if (world && sid === currentSessionId) {
           world.setFighterFcsOverride(fighterId, null);
         }
-        customFcsActive = false;
-        postMsg({
-          type: 'runtimeError',
-          source: 'fcs',
-          message: runtimeErr instanceof Error ? runtimeErr.message : String(runtimeErr),
-          revertedToBaseline: true
-        });
+        if (sid === currentSessionId) {
+          customFcsActive = false;
+          postMsg({
+            type: 'runtimeError',
+            sessionId: sid,
+            source: 'fcs',
+            message: runtimeErr instanceof Error ? runtimeErr.message : String(runtimeErr),
+            revertedToBaseline: true
+          });
+        }
       });
 
       if (!compiled.ok || !compiled.hook) {
         postMsg({
           type: 'hotReloadResult',
+          sessionId: currentSessionId,
           ok: false,
           active: customFcsActive,
           label: msg.label,
@@ -389,6 +448,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
       customFcsActive = true;
       postMsg({
         type: 'hotReloadResult',
+        sessionId: currentSessionId,
         ok: true,
         active: true,
         label: msg.label,
@@ -402,6 +462,7 @@ workerScope.onmessage = (event: MessageEvent<MainToWorkerMessage>) => {
         customFcsActive = false;
         postMsg({
           type: 'hotReloadResult',
+          sessionId: currentSessionId,
           ok: true,
           active: false,
           label: '标杆矢量飞控（内置）',

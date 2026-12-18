@@ -5,7 +5,7 @@ import { bracketMatching, indentOnInput } from '@codemirror/language';
 import { EditorState } from '@codemirror/state';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { EditorView, highlightActiveLine, keymap, lineNumbers } from '@codemirror/view';
-import { FCS_TEMPLATES, type FcsTemplatePreset } from '../worker/fcsSandbox.js';
+import { FCS_TEMPLATES, type FcsTemplatePreset } from '../worker/fcsTemplates.js';
 import type { HotReloadReport } from '../worker/simClient.js';
 
 export interface FcsWorkbenchProps {
@@ -20,17 +20,34 @@ export interface FcsWorkbenchProps {
 const editorThemeOverrides = EditorView.theme({
   '&': {
     height: '100%',
-    fontSize: '12px',
-    backgroundColor: '#0a121d'
+    fontSize: '11.5px',
+    backgroundColor: '#060b0f',
+    color: '#d4e2ec'
   },
   '.cm-scroller': {
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+    fontFamily: "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     overflow: 'auto'
   },
+  '.cm-content': {
+    caretColor: '#39ff88'
+  },
+  '.cm-cursor, .cm-dropCursor': {
+    borderLeftColor: '#39ff88'
+  },
+  '.cm-activeLine': {
+    backgroundColor: 'rgba(57, 255, 136, 0.06)'
+  },
+  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
+    backgroundColor: 'rgba(76, 201, 232, 0.24)'
+  },
   '.cm-gutters': {
-    backgroundColor: '#08101a',
-    borderRight: '1px solid rgba(56, 189, 248, 0.16)',
-    color: '#64748b'
+    backgroundColor: '#090f15',
+    borderRight: '1px solid rgba(116, 140, 160, 0.24)',
+    color: '#5f7486'
+  },
+  '.cm-activeLineGutter': {
+    backgroundColor: 'rgba(57, 255, 136, 0.1)',
+    color: '#39ff88'
   }
 });
 
@@ -112,9 +129,9 @@ export const FcsWorkbench: React.FC<FcsWorkbenchProps> = ({
     <div className="workbench-pane" data-testid="fcs-workbench">
       <div className="workbench-header">
         <div className="workbench-title-row">
-          <span className="panel-section-title">100Hz 飞控热重载沙盒（sucrase）</span>
+          <span className="panel-section-title">100Hz 飞控热重载沙盒</span>
           <span className={`status-pill ${active ? 'status-pill-cyan' : 'status-pill-emerald'}`}>
-            {active ? '自定义生效' : '内置标杆'}
+            {active ? 'CUSTOM FCS' : 'BASELINE'}
           </span>
         </div>
         <div className="template-strip">
@@ -145,7 +162,7 @@ export const FcsWorkbench: React.FC<FcsWorkbenchProps> = ({
           data-testid="btn-hot-reload"
           onClick={handleCompileAndInject}
         >
-          热重载并注入（不重置飞行）
+          热重载并注入
         </button>
         <button
           type="button"
@@ -162,20 +179,20 @@ export const FcsWorkbench: React.FC<FcsWorkbenchProps> = ({
           onClick={handleTriggerWatchdogTest}
           title="立即注入 while(true){} 验证看门狗秒杀卡死 Worker 与 1Hz 快照恢复"
         >
-          注入死循环压测
+          死循环压测
         </button>
       </div>
 
       <div className="workbench-diagnostics" data-testid="fcs-diagnostics">
         <div className="diag-meta-row">
-          <span>1Hz 快照点：{lastSnapshotSimSec.toFixed(1)} s</span>
-          <span>看门狗恢复次数：{watchdogRecoveryCount}</span>
+          <span>1Hz 快照：{lastSnapshotSimSec.toFixed(1)} s</span>
+          <span>看门狗恢复：{watchdogRecoveryCount}</span>
         </div>
         {lastReport ? (
           lastReport.ok ? (
             <div className="diag-box diag-ok">
               {lastReport.active
-                ? `已热重载「${lastReport.label ?? '自定义飞控'}」（sucrase 转译 ${lastReport.compileMs.toFixed(2)} ms）`
+                ? `已热重载「${lastReport.label ?? '自定义飞控'}」（sucrase ${lastReport.compileMs.toFixed(2)} ms）`
                 : '已切换回内置标杆 100Hz 矢量飞控。'}
             </div>
           ) : (
@@ -192,10 +209,12 @@ export const FcsWorkbench: React.FC<FcsWorkbenchProps> = ({
           )
         ) : (
           <div className="diag-box diag-neutral">
-            编辑 TS/JS 控制律后点击“热重载并注入”，无需重置飞行高度与能量即可实时对比示波器响应。
+            编辑 TS/JS 控制律后点击“热重载并注入”，无需重置飞行状态即可实时对比 MFD 示波器响应。
           </div>
         )}
       </div>
     </div>
   );
 };
+
+export default FcsWorkbench;

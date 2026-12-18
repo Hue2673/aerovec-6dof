@@ -284,76 +284,130 @@ export class SensorBus {
 
   public exportSnapshot(): SensorBusSnapshot {
     const ringSnap: SensorBusBufferedRecordSnapshot[] = [];
-    for (let i = 0; i < this.ring.length; i++) {
-      const r = this.ring[i]!;
-      ringSnap.push({
-        valid: r.valid,
-        timeSec: r.timeSec,
-        imuAccel: [r.imuAccel[0]!, r.imuAccel[1]!, r.imuAccel[2]!],
-        cgAccel: [r.cgAccel[0]!, r.cgAccel[1]!, r.cgAccel[2]!],
-        omega: [r.omega[0]!, r.omega[1]!, r.omega[2]!],
-        quat: [r.quat[0]!, r.quat[1]!, r.quat[2]!, r.quat[3]!],
-        posNed: [r.posNed[0]!, r.posNed[1]!, r.posNed[2]!],
-        velNed: [r.velNed[0]!, r.velNed[1]!, r.velNed[2]!],
-        airspeedMS: r.airspeedMS,
-        alphaRad: r.alphaRad,
-        betaRad: r.betaRad,
-        mach: r.mach,
-        altitudeM: r.altitudeM,
-        dynamicPressurePa: r.dynamicPressurePa,
-        nzG: r.nzG,
-        imuNzG: r.imuNzG
-      });
+    if (this.ringCount > 0) {
+      if (this.delaySec === 0) {
+        // 零延迟模式仅需持久化最新 1 槽（与 32 槽快照在恢复及后续推演中逐位等价，可减少 ~90% 快照体积）
+        const latestIdx = (this.ringHead - 1 + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
+        const r = this.ring[latestIdx]!;
+        if (r.valid) {
+          ringSnap.push({
+            valid: r.valid,
+            timeSec: r.timeSec,
+            imuAccel: [r.imuAccel[0]!, r.imuAccel[1]!, r.imuAccel[2]!],
+            cgAccel: [r.cgAccel[0]!, r.cgAccel[1]!, r.cgAccel[2]!],
+            omega: [r.omega[0]!, r.omega[1]!, r.omega[2]!],
+            quat: [r.quat[0]!, r.quat[1]!, r.quat[2]!, r.quat[3]!],
+            posNed: [r.posNed[0]!, r.posNed[1]!, r.posNed[2]!],
+            velNed: [r.velNed[0]!, r.velNed[1]!, r.velNed[2]!],
+            airspeedMS: r.airspeedMS,
+            alphaRad: r.alphaRad,
+            betaRad: r.betaRad,
+            mach: r.mach,
+            altitudeM: r.altitudeM,
+            dynamicPressurePa: r.dynamicPressurePa,
+            nzG: r.nzG,
+            imuNzG: r.imuNzG
+          });
+        }
+        return {
+          prng: this.prng.getState(),
+          ringHead: ringSnap.length % DELAY_RING_CAPACITY,
+          ringCount: ringSnap.length,
+          ring: ringSnap
+        };
+      }
+
+      // 延迟模式按时间先后顺序仅导出有效槽位
+      const startIdx = (this.ringHead - this.ringCount + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
+      for (let i = 0; i < this.ringCount; i++) {
+        const r = this.ring[(startIdx + i) % DELAY_RING_CAPACITY]!;
+        ringSnap.push({
+          valid: r.valid,
+          timeSec: r.timeSec,
+          imuAccel: [r.imuAccel[0]!, r.imuAccel[1]!, r.imuAccel[2]!],
+          cgAccel: [r.cgAccel[0]!, r.cgAccel[1]!, r.cgAccel[2]!],
+          omega: [r.omega[0]!, r.omega[1]!, r.omega[2]!],
+          quat: [r.quat[0]!, r.quat[1]!, r.quat[2]!, r.quat[3]!],
+          posNed: [r.posNed[0]!, r.posNed[1]!, r.posNed[2]!],
+          velNed: [r.velNed[0]!, r.velNed[1]!, r.velNed[2]!],
+          airspeedMS: r.airspeedMS,
+          alphaRad: r.alphaRad,
+          betaRad: r.betaRad,
+          mach: r.mach,
+          altitudeM: r.altitudeM,
+          dynamicPressurePa: r.dynamicPressurePa,
+          nzG: r.nzG,
+          imuNzG: r.imuNzG
+        });
+      }
+      return {
+        prng: this.prng.getState(),
+        ringHead: ringSnap.length % DELAY_RING_CAPACITY,
+        ringCount: ringSnap.length,
+        ring: ringSnap
+      };
     }
+
     return {
       prng: this.prng.getState(),
-      ringHead: this.ringHead,
-      ringCount: this.ringCount,
+      ringHead: 0,
+      ringCount: 0,
       ring: ringSnap
     };
   }
 
   public importSnapshot(snapshot: SensorBusSnapshot): void {
-    if (snapshot.ring.length !== this.ring.length) {
+    if (snapshot.ring.length > this.ring.length) {
       throw new Error(
-        `SensorBus ring capacity mismatch: expected ${this.ring.length}, got ${snapshot.ring.length}`
+        `SensorBus ring capacity exceeded: max ${this.ring.length}, got ${snapshot.ring.length}`
+      );
+    }
+    if (snapshot.ringCount < 0 || snapshot.ringCount > this.ring.length) {
+      throw new Error(
+        `SensorBus ringCount out of bounds: expected [0, ${this.ring.length}], got ${snapshot.ringCount}`
       );
     }
     this.prng.setState(snapshot.prng);
-    this.ringHead = snapshot.ringHead;
+    const len = snapshot.ring.length;
+    this.ringHead = ((snapshot.ringHead % DELAY_RING_CAPACITY) + DELAY_RING_CAPACITY) % DELAY_RING_CAPACITY;
     this.ringCount = snapshot.ringCount;
     for (let i = 0; i < this.ring.length; i++) {
       const dst = this.ring[i]!;
-      const src = snapshot.ring[i]!;
-      dst.valid = src.valid;
-      dst.timeSec = src.timeSec;
-      dst.imuAccel[0] = src.imuAccel[0];
-      dst.imuAccel[1] = src.imuAccel[1];
-      dst.imuAccel[2] = src.imuAccel[2];
-      dst.cgAccel[0] = src.cgAccel[0];
-      dst.cgAccel[1] = src.cgAccel[1];
-      dst.cgAccel[2] = src.cgAccel[2];
-      dst.omega[0] = src.omega[0];
-      dst.omega[1] = src.omega[1];
-      dst.omega[2] = src.omega[2];
-      dst.quat[0] = src.quat[0];
-      dst.quat[1] = src.quat[1];
-      dst.quat[2] = src.quat[2];
-      dst.quat[3] = src.quat[3];
-      dst.posNed[0] = src.posNed[0];
-      dst.posNed[1] = src.posNed[1];
-      dst.posNed[2] = src.posNed[2];
-      dst.velNed[0] = src.velNed[0];
-      dst.velNed[1] = src.velNed[1];
-      dst.velNed[2] = src.velNed[2];
-      dst.airspeedMS = src.airspeedMS;
-      dst.alphaRad = src.alphaRad;
-      dst.betaRad = src.betaRad;
-      dst.mach = src.mach;
-      dst.altitudeM = src.altitudeM;
-      dst.dynamicPressurePa = src.dynamicPressurePa;
-      dst.nzG = src.nzG;
-      dst.imuNzG = src.imuNzG;
+      if (i < len) {
+        const src = snapshot.ring[i]!;
+        dst.valid = src.valid;
+        dst.timeSec = src.timeSec;
+        dst.imuAccel[0] = src.imuAccel[0];
+        dst.imuAccel[1] = src.imuAccel[1];
+        dst.imuAccel[2] = src.imuAccel[2];
+        dst.cgAccel[0] = src.cgAccel[0];
+        dst.cgAccel[1] = src.cgAccel[1];
+        dst.cgAccel[2] = src.cgAccel[2];
+        dst.omega[0] = src.omega[0];
+        dst.omega[1] = src.omega[1];
+        dst.omega[2] = src.omega[2];
+        dst.quat[0] = src.quat[0];
+        dst.quat[1] = src.quat[1];
+        dst.quat[2] = src.quat[2];
+        dst.quat[3] = src.quat[3];
+        dst.posNed[0] = src.posNed[0];
+        dst.posNed[1] = src.posNed[1];
+        dst.posNed[2] = src.posNed[2];
+        dst.velNed[0] = src.velNed[0];
+        dst.velNed[1] = src.velNed[1];
+        dst.velNed[2] = src.velNed[2];
+        dst.airspeedMS = src.airspeedMS;
+        dst.alphaRad = src.alphaRad;
+        dst.betaRad = src.betaRad;
+        dst.mach = src.mach;
+        dst.altitudeM = src.altitudeM;
+        dst.dynamicPressurePa = src.dynamicPressurePa;
+        dst.nzG = src.nzG;
+        dst.imuNzG = src.imuNzG;
+      } else {
+        dst.valid = false;
+        dst.timeSec = 0;
+      }
     }
   }
 
@@ -513,9 +567,15 @@ export class SensorBus {
       );
       slot.altitudeM = input.altitudeM + this.prng.nextGaussian() * this.altitudeNoiseStdM;
     } else {
-      slot.imuAccel.set(this.rawImuTmp);
-      slot.cgAccel.set(input.accelCgBodyMS2);
-      slot.omega.set(input.omegaBodyRadS);
+      slot.imuAccel[0] = this.rawImuTmp[0]!;
+      slot.imuAccel[1] = this.rawImuTmp[1]!;
+      slot.imuAccel[2] = this.rawImuTmp[2]!;
+      slot.cgAccel[0] = input.accelCgBodyMS2[0]!;
+      slot.cgAccel[1] = input.accelCgBodyMS2[1]!;
+      slot.cgAccel[2] = input.accelCgBodyMS2[2]!;
+      slot.omega[0] = input.omegaBodyRadS[0]!;
+      slot.omega[1] = input.omegaBodyRadS[1]!;
+      slot.omega[2] = input.omegaBodyRadS[2]!;
       slot.alphaRad = input.alphaRad;
       slot.betaRad = input.betaRad;
       slot.airspeedMS = input.airspeedMS;
@@ -526,9 +586,16 @@ export class SensorBus {
     slot.dynamicPressurePa = input.dynamicPressurePa;
     slot.nzG = -slot.cgAccel[2]! / ISA_G0;
     slot.imuNzG = -slot.imuAccel[2]! / ISA_G0;
-    slot.quat.set(input.quat);
-    slot.posNed.set(input.posNedM);
-    slot.velNed.set(input.velNedMS);
+    slot.quat[0] = input.quat[0]!;
+    slot.quat[1] = input.quat[1]!;
+    slot.quat[2] = input.quat[2]!;
+    slot.quat[3] = input.quat[3]!;
+    slot.posNed[0] = input.posNedM[0]!;
+    slot.posNed[1] = input.posNedM[1]!;
+    slot.posNed[2] = input.posNedM[2]!;
+    slot.velNed[0] = input.velNedMS[0]!;
+    slot.velNed[1] = input.velNedMS[1]!;
+    slot.velNed[2] = input.velNedMS[2]!;
 
     // 3. 按 delaySec 从环形队列选取最接近 (timeSec - delaySec) 的已延迟样本
     return this.writeDelayedSampleFromRing(input.timeSec, slot, out);

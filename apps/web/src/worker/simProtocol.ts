@@ -6,7 +6,7 @@ import type {
   TargetRuntimeView,
   VehicleRuntimeView
 } from '@aerovec/core/world';
-import type { ScenarioId, ScenarioRuntimeMeta } from '../scenarios/assetCatalog.js';
+import type { ScenarioId, ScenarioRuntimeMeta } from '../scenarios/scenarioCatalog.js';
 
 /**
  * 零拷贝 Transferable ArrayBuffer 双缓冲遥测帧布局（Float64Array，不依赖 SharedArrayBuffer/COOP/COEP）。
@@ -360,6 +360,7 @@ export function packTelemetryFrame(
 export type MainToWorkerMessage =
   | {
       readonly type: 'init';
+      readonly sessionId?: number;
       readonly scenarioId: ScenarioId;
       readonly seed?: number;
       readonly enableDryden?: boolean;
@@ -383,17 +384,26 @@ export type MainToWorkerMessage =
   | { readonly type: 'requestSnapshot' }
   | { readonly type: 'ping'; readonly id: number; readonly sentAtMs: number };
 
+export interface RestoredSessionState {
+  readonly releasedVehicleIds: readonly string[];
+  readonly pilotCommand?: FighterPilotCommand;
+  readonly gearControl?: GearControlInput;
+}
+
 export type WorkerToMainMessage =
   | {
       readonly type: 'ready';
+      readonly sessionId?: number;
       readonly scenarioId: ScenarioId;
       readonly restoredFromSnapshot: boolean;
       readonly restoredSimTimeSec: number;
       readonly meta: ScenarioRuntimeMeta;
+      readonly restoredState?: RestoredSessionState;
     }
-  | { readonly type: 'telemetry'; readonly buffer: ArrayBuffer }
+  | { readonly type: 'telemetry'; readonly sessionId?: number; readonly buffer: ArrayBuffer }
   | {
       readonly type: 'snapshot';
+      readonly sessionId?: number;
       readonly snapshot?: SimulationWorldSnapshot;
       readonly snapshotJson?: ArrayBuffer;
       readonly simTimeSec: number;
@@ -401,6 +411,7 @@ export type WorkerToMainMessage =
   | { readonly type: 'pong'; readonly id: number; readonly sentAtMs: number; readonly workerTimeMs: number }
   | {
       readonly type: 'hotReloadResult';
+      readonly sessionId?: number;
       readonly ok: boolean;
       readonly active: boolean;
       readonly label?: string;
@@ -411,6 +422,7 @@ export type WorkerToMainMessage =
     }
   | {
       readonly type: 'runtimeError';
+      readonly sessionId?: number;
       readonly source: 'fcs' | 'worker';
       readonly message: string;
       readonly line?: number;
@@ -418,11 +430,13 @@ export type WorkerToMainMessage =
     }
   | {
       readonly type: 'vehicleReleased';
+      readonly sessionId?: number;
       readonly vehicleId: string;
       readonly releaseTimeSec: number;
     }
   | {
       readonly type: 'statusNotice';
+      readonly sessionId?: number;
       readonly level: 'info' | 'warn' | 'error';
       readonly text: string;
     };

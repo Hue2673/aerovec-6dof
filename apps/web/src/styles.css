@@ -1,17 +1,40 @@
+/* ==========================================================================
+   AeroVec-6DOF — 极简 DCS 现代军工战术视界与渐进式工程抽屉样式
+   ========================================================================== */
 :root {
   color-scheme: dark;
-  --bg-deep: #060d17;
-  --bg-panel: rgba(9, 18, 30, 0.94);
-  --bg-card: rgba(15, 29, 46, 0.86);
-  --border-subtle: rgba(71, 118, 160, 0.28);
-  --border-accent: rgba(56, 189, 248, 0.55);
-  --text-primary: #e6f0fa;
-  --text-secondary: #90a8c0;
-  --accent-cyan: #38bdf8;
-  --accent-green: #10b981;
-  --accent-amber: #f59e0b;
-  --accent-red: #ef4444;
-  --topbar-h: 46px;
+
+  --dcs-bg-void: #070a0e;
+  --dcs-bg-pill: rgba(8, 14, 20, 0.68);
+  --dcs-bg-pill-hover: rgba(16, 26, 36, 0.84);
+  --dcs-bg-panel: rgba(10, 15, 21, 0.94);
+  --dcs-bg-card: rgba(16, 23, 31, 0.88);
+  --dcs-bg-well: #090e14;
+  --dcs-bg-mfd: #050a0d;
+
+  --dcs-border-subtle: rgba(124, 150, 172, 0.28);
+  --dcs-border-metal: rgba(142, 168, 190, 0.42);
+  --dcs-border-active: rgba(57, 255, 136, 0.62);
+  --dcs-border-cyan: rgba(76, 201, 232, 0.6);
+
+  --dcs-text-primary: #dce6ef;
+  --dcs-text-secondary: #92a6b8;
+  --dcs-text-muted: #64788a;
+
+  --dcs-hud: #39ff88;
+  --dcs-hud-dim: rgba(57, 255, 136, 0.16);
+  --dcs-cyan: #4cc9e8;
+  --dcs-cyan-dim: rgba(76, 201, 232, 0.18);
+  --dcs-amber: #f0a429;
+  --dcs-amber-dim: rgba(240, 164, 41, 0.22);
+  --dcs-red: #e85353;
+  --dcs-red-dim: rgba(232, 83, 83, 0.24);
+
+  --font-ui: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
 }
 
 * {
@@ -26,177 +49,32 @@ body,
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--bg-deep);
-  color: var(--text-primary);
-  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
+  background: var(--dcs-bg-void);
+  color: var(--dcs-text-primary);
+  font-family: var(--font-ui);
   -webkit-font-smoothing: antialiased;
   user-select: none;
 }
 
+.mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ==================== 全屏无界 3D 舞台 ==================== */
 .app-shell {
-  display: flex;
-  flex-direction: column;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
-}
-
-/* ==================== 顶部命令栏 ==================== */
-.top-bar {
-  height: var(--topbar-h);
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
-  background: linear-gradient(180deg, #0c1726 0%, #08111d 100%);
-  border-bottom: 1px solid var(--border-subtle);
-  z-index: 30;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-}
-
-.top-bar::-webkit-scrollbar {
-  display: none;
-}
-
-.top-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.brand-mark {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 800;
-  font-size: 13px;
-  letter-spacing: 0.04em;
-  color: #f1f5f9;
-  white-space: nowrap;
-}
-
-.brand-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--accent-cyan);
-  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
-}
-
-.scenario-select {
-  height: 30px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: #0d1b2c;
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-  outline: none;
-  max-width: 240px;
-  cursor: pointer;
-}
-
-.scenario-select:focus {
-  border-color: var(--accent-cyan);
-}
-
-.seg-group {
-  display: inline-flex;
-  background: #0a1523;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  padding: 2px;
-  gap: 2px;
-}
-
-.seg-btn {
-  height: 24px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background 0.14s, color 0.14s;
-}
-
-.seg-btn:hover {
-  color: var(--text-primary);
-}
-
-.seg-btn.is-active {
-  background: rgba(56, 189, 248, 0.22);
-  color: #e0f2fe;
-}
-
-.top-btn {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: #0f1e30;
-  color: var(--text-primary);
-  font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  transition: background 0.14s, border-color 0.14s;
-}
-
-.top-btn:hover {
-  background: #172b44;
-  border-color: var(--border-accent);
-}
-
-.top-btn.is-active {
-  background: rgba(56, 189, 248, 0.2);
-  border-color: var(--accent-cyan);
-  color: #e0f2fe;
-}
-
-.top-btn-fire {
-  background: rgba(217, 119, 6, 0.24);
-  border-color: rgba(245, 158, 11, 0.65);
-  color: #fef3c7;
-}
-
-.top-btn-fire:hover {
-  background: rgba(217, 119, 6, 0.42);
-}
-
-.top-btn-fire:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-
-/* ==================== 主体分栏布局（严格零重叠） ==================== */
-.main-workspace {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  width: 100%;
-  overflow: hidden;
+  background: var(--dcs-bg-void);
 }
 
 .viewport-stage {
-  flex: 1;
-  min-width: 0;
+  width: 100%;
   height: 100%;
   position: relative;
   overflow: hidden;
-  background: #09131f;
+  background: #0a121a;
 }
 
 .three-mount {
@@ -215,50 +93,227 @@ body,
   z-index: 10;
 }
 
-/* 顶部告警条（看门狗恢复/异常提示，不遮挡 HUD 中央区域） */
+/* ==================== 极简悬浮顶栏胶囊（零黑条裁切） ==================== */
+.floating-top-bar {
+  position: absolute;
+  top: max(8px, env(safe-area-inset-top));
+  left: max(10px, env(safe-area-inset-left));
+  right: max(10px, env(safe-area-inset-right));
+  z-index: 22;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  pointer-events: auto;
+  flex-shrink: 0;
+}
+
+.pill-select,
+.pill-btn {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--dcs-border-subtle);
+  background: var(--dcs-bg-pill);
+  color: var(--dcs-text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  outline: none;
+}
+
+.pill-select {
+  max-width: 156px;
+}
+
+.pill-btn:hover,
+.pill-select:hover {
+  background: var(--dcs-bg-pill-hover);
+  border-color: var(--dcs-border-metal);
+}
+
+.pill-btn.is-active {
+  background: rgba(14, 48, 28, 0.82);
+  border-color: var(--dcs-border-active);
+  color: #dcffe9;
+}
+
+.pill-btn-drawer {
+  border-color: var(--dcs-border-metal);
+}
+
+/* 中央单行战术任务胶囊 */
+.mission-pill {
+  pointer-events: auto;
+  height: 26px;
+  max-width: 380px;
+  padding: 0 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(116, 146, 168, 0.3);
+  background: rgba(7, 13, 19, 0.62);
+  color: var(--dcs-text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mission-pill.is-shoot {
+  border-color: var(--dcs-amber);
+  background: rgba(46, 28, 6, 0.78);
+}
+
+.mission-pill.is-complete {
+  border-color: var(--dcs-hud);
+  background: rgba(10, 44, 24, 0.82);
+}
+
+.mission-badge {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--dcs-hud);
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+
+.mission-pill.is-shoot .mission-badge {
+  color: var(--dcs-amber);
+}
+
+.mission-hint {
+  font-size: 10.5px;
+  color: var(--dcs-text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ==================== 底部极简刚需操作条（居中克制 4 键） ==================== */
+.pilot-action-bar {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: rgba(7, 12, 18, 0.56);
+  border: 1px solid rgba(124, 150, 172, 0.24);
+  pointer-events: auto;
+}
+
+.action-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--dcs-border-subtle);
+  background: rgba(14, 22, 30, 0.82);
+  color: var(--dcs-text-primary);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.action-pill:hover {
+  border-color: var(--dcs-border-metal);
+  background: rgba(24, 34, 46, 0.92);
+}
+
+.action-pill.is-active {
+  background: rgba(14, 48, 28, 0.86);
+  border-color: var(--dcs-border-active);
+  color: #dcffe9;
+}
+
+.action-pill.is-cyan {
+  background: rgba(10, 42, 56, 0.86);
+  border-color: var(--dcs-border-cyan);
+  color: #dcf7ff;
+}
+
+.action-pill-fire {
+  background: rgba(118, 58, 10, 0.72);
+  border-color: rgba(240, 164, 41, 0.68);
+  color: #ffebc2;
+}
+
+.action-pill-fire.is-shoot-ready {
+  background: rgba(176, 90, 12, 0.92);
+  border-color: var(--dcs-amber);
+  color: #fff6de;
+}
+
+.action-pill-fire:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+/* ==================== 告警条 ==================== */
 .alert-banner {
   position: absolute;
-  top: 10px;
+  top: 44px;
   left: 12px;
   right: 12px;
-  max-width: 620px;
+  max-width: 560px;
   margin: 0 auto;
-  z-index: 25;
+  z-index: 26;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 10px;
-  padding: 9px 12px;
-  border-radius: 8px;
-  font-size: 12px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
   line-height: 1.45;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(8px);
 }
 
 .alert-error {
-  background: rgba(127, 29, 29, 0.92);
-  border: 1px solid #f87171;
+  background: rgba(58, 16, 18, 0.95);
+  border: 1px solid var(--dcs-red);
+  border-left: 3px solid var(--dcs-red);
   color: #fee2e2;
 }
 
 .alert-warn {
-  background: rgba(120, 53, 15, 0.92);
-  border: 1px solid #fbbf24;
+  background: rgba(56, 36, 10, 0.95);
+  border: 1px solid var(--dcs-amber);
+  border-left: 3px solid var(--dcs-amber);
   color: #fef3c7;
 }
 
 .alert-info {
-  background: rgba(12, 74, 110, 0.9);
-  border: 1px solid #38bdf8;
-  color: #e0f2fe;
+  background: rgba(12, 32, 46, 0.94);
+  border: 1px solid var(--dcs-cyan);
+  border-left: 3px solid var(--dcs-cyan);
+  color: #e0f7fe;
 }
 
 .alert-close {
-  border: none;
-  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.08);
   color: inherit;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   width: 22px;
   height: 22px;
   cursor: pointer;
@@ -266,71 +321,69 @@ body,
   font-weight: 700;
 }
 
-/* 键盘快捷提示角标（桌面端可见） */
-.hotkey-hint {
+/* ==================== 按需滑出工程与战术抽屉（叠加层，不触发布局重排） ==================== */
+.eng-drawer {
   position: absolute;
-  top: 8px;
-  left: 10px;
-  z-index: 12;
-  padding: 3px 8px;
-  border-radius: 4px;
-  background: rgba(6, 15, 26, 0.62);
-  border: 1px solid rgba(71, 118, 160, 0.25);
-  color: #94aec8;
-  font-size: 10.5px;
-  pointer-events: none;
-}
-
-/* ==================== 右侧工程侧边工作台 ==================== */
-.side-dock {
-  width: 380px;
-  flex-shrink: 0;
-  height: 100%;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(368px, 92vw);
+  z-index: 32;
   display: flex;
   flex-direction: column;
-  background: var(--bg-panel);
-  border-left: 1px solid var(--border-subtle);
-  z-index: 20;
+  background: var(--dcs-bg-panel);
+  border-left: 1px solid var(--dcs-border-metal);
   overflow: hidden;
+  contain: layout style paint;
 }
 
 .dock-tabs {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: #08121f;
+  border-bottom: 1px solid var(--dcs-border-subtle);
+  background: #080c11;
   flex-shrink: 0;
 }
 
 .dock-tab {
   flex: 1;
-  height: 28px;
+  height: 26px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--text-secondary);
-  font-size: 11.5px;
+  color: var(--dcs-text-secondary);
+  font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
 }
 
+.dock-tab:hover {
+  color: var(--dcs-text-primary);
+}
+
 .dock-tab.is-active {
-  background: rgba(56, 189, 248, 0.16);
-  border-color: rgba(56, 189, 248, 0.45);
-  color: #e0f2fe;
+  background: var(--dcs-hud-dim);
+  border-color: var(--dcs-border-active);
+  color: #dcffe9;
 }
 
 .dock-close-btn {
-  width: 28px;
-  height: 28px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: #0f1e30;
-  color: var(--text-secondary);
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--dcs-border-subtle);
+  background: var(--dcs-bg-card);
+  color: var(--dcs-text-secondary);
   cursor: pointer;
-  font-size: 13px;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.dock-close-btn:hover {
+  border-color: var(--dcs-border-metal);
+  color: var(--dcs-text-primary);
 }
 
 .dock-content {
@@ -343,22 +396,35 @@ body,
   gap: 7px;
 }
 
-/* 飞行控制卡片 */
 .control-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  padding: 7px 9px;
+  background: var(--dcs-bg-card);
+  border: 1px solid var(--dcs-border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 9px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
 
 .panel-section-title {
-  font-size: 11.5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
   font-weight: 700;
-  color: #cbd5e1;
-  letter-spacing: 0.02em;
+  color: #b7cadb;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.panel-section-title::before {
+  content: '';
+  width: 3px;
+  height: 10px;
+  background: var(--dcs-hud);
+  border-radius: 1px;
+  flex-shrink: 0;
 }
 
 .slider-row {
@@ -370,48 +436,78 @@ body,
 .slider-label-line {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   font-size: 11px;
-  color: var(--text-secondary);
+  color: var(--dcs-text-secondary);
 }
 
 .slider-label-line strong {
-  color: var(--text-primary);
-  font-family: ui-monospace, monospace;
+  color: var(--dcs-hud);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 11.5px;
 }
 
 input[type='range'] {
   width: 100%;
-  accent-color: var(--accent-cyan);
+  height: 16px;
+  accent-color: var(--dcs-hud);
   cursor: pointer;
 }
 
 .mode-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
 }
 
 .mode-btn {
-  height: 27px;
-  border-radius: 5px;
-  border: 1px solid var(--border-subtle);
-  background: #0b1726;
-  color: var(--text-secondary);
-  font-size: 11px;
-  font-weight: 600;
+  height: 26px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--dcs-border-subtle);
+  background: var(--dcs-bg-well);
+  color: var(--dcs-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
   cursor: pointer;
 }
 
 .mode-btn.is-active {
-  background: rgba(56, 189, 248, 0.22);
-  border-color: var(--accent-cyan);
-  color: #f0f9ff;
+  background: var(--dcs-hud-dim);
+  border-color: var(--dcs-hud);
+  color: #e6fff0;
 }
 
 .quick-maneuver-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 5px;
+}
+
+.top-btn {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--dcs-border-subtle);
+  background: #121a24;
+  color: var(--dcs-text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.top-btn.is-active {
+  background: var(--dcs-hud-dim);
+  border-color: var(--dcs-border-active);
+  color: #dcffe9;
+}
+
+.top-btn.is-cyan-active {
+  background: var(--dcs-cyan-dim);
+  border-color: var(--dcs-border-cyan);
+  color: #daf6fd;
 }
 
 .toggle-row {
@@ -419,36 +515,49 @@ input[type='range'] {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
-  color: #cbd5e1;
+  font-size: 11px;
+  color: var(--dcs-text-secondary);
+}
+
+.toggle-row input[type='checkbox'] {
+  accent-color: var(--dcs-hud);
+  width: 14px;
+  height: 14px;
+  cursor: pointer;
 }
 
 .scenario-note {
   font-size: 11px;
   line-height: 1.45;
-  color: #9fb3c8;
-  background: rgba(7, 16, 28, 0.68);
-  border-radius: 6px;
-  padding: 7px 8px;
-  border: 1px solid rgba(56, 189, 248, 0.14);
+  color: var(--dcs-text-secondary);
+  background: var(--dcs-bg-well);
+  border-radius: var(--radius-sm);
+  padding: 7px 9px;
+  border: 1px solid var(--dcs-border-subtle);
+  border-left: 2px solid var(--dcs-cyan);
 }
 
-/* ==================== 示波器模块 ==================== */
-.osc-section {
-  border-top: 1px solid var(--border-subtle);
-  padding: 6px 8px 8px;
-  background: #07101b;
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
+.scenario-note strong {
+  display: block;
+  color: var(--dcs-text-primary);
+  font-size: 11.5px;
+  margin-bottom: 2px;
 }
 
+.hotkey-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+  font-size: 10px;
+  color: var(--dcs-text-secondary);
+}
+
+/* ==================== MFD 示波器 & TacView-Lite 复盘 ==================== */
 .osc-section.is-expanded {
   flex: 1;
-  border-top: none;
-  padding: 0;
-  background: transparent;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .osc-header {
@@ -467,33 +576,30 @@ input[type='range'] {
 
 .osc-tab {
   padding: 3px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border-subtle);
-  background: #0c1929;
-  color: var(--text-secondary);
-  font-size: 10.5px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--dcs-border-subtle);
+  background: var(--dcs-bg-well);
+  color: var(--dcs-text-secondary);
+  font-family: var(--font-mono);
+  font-size: 10px;
   font-weight: 600;
   cursor: pointer;
 }
 
 .osc-tab.is-active {
-  background: rgba(16, 185, 129, 0.2);
-  border-color: #10b981;
-  color: #d1fae5;
+  background: var(--dcs-hud-dim);
+  border-color: var(--dcs-hud);
+  color: #dcffe9;
 }
 
 .osc-canvas-wrap {
   width: 100%;
-  height: 132px;
-  border-radius: 6px;
-  overflow: hidden;
-  border: 1px solid var(--border-subtle);
-  background: #07111c;
-}
-
-.osc-section.is-expanded .osc-canvas-wrap {
   flex: 1;
-  min-height: 180px;
+  min-height: 220px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--dcs-border-metal);
+  background: var(--dcs-bg-mfd);
 }
 
 .osc-canvas {
@@ -502,13 +608,88 @@ input[type='range'] {
   display: block;
 }
 
+.debrief-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: 1;
+}
+
+.debrief-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.debrief-canvas-wrap {
+  width: 100%;
+  height: 232px;
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  border: 1px solid var(--dcs-border-metal);
+  background: var(--dcs-bg-mfd);
+}
+
+.debrief-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.metric-cell {
+  background: var(--dcs-bg-well);
+  border: 1px solid var(--dcs-border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.metric-cell span {
+  font-size: 9.5px;
+  color: var(--dcs-text-secondary);
+}
+
+.metric-cell strong {
+  font-size: 12px;
+  color: var(--dcs-hud);
+}
+
+.event-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 148px;
+  overflow-y: auto;
+}
+
+.event-log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  padding: 3px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--dcs-bg-well);
+  color: var(--dcs-text-secondary);
+}
+
+.event-log-row strong {
+  color: var(--dcs-text-primary);
+  font-weight: 600;
+  flex: 1;
+}
+
 /* ==================== CodeMirror 飞控热重载台 ==================== */
 .workbench-pane {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 
 .workbench-header {
@@ -526,27 +707,29 @@ input[type='range'] {
 
 .status-pill {
   padding: 2px 7px;
-  border-radius: 999px;
-  font-size: 10px;
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
   font-weight: 700;
+  letter-spacing: 0.04em;
 }
 
 .status-pill-emerald {
-  background: rgba(16, 185, 129, 0.18);
-  border: 1px solid rgba(16, 185, 129, 0.55);
-  color: #a7f3d0;
+  background: var(--dcs-hud-dim);
+  border: 1px solid var(--dcs-border-active);
+  color: #dcffe9;
 }
 
 .status-pill-cyan {
-  background: rgba(56, 189, 248, 0.2);
-  border: 1px solid rgba(56, 189, 248, 0.6);
-  color: #e0f2fe;
+  background: var(--dcs-cyan-dim);
+  border: 1px solid var(--dcs-border-cyan);
+  color: #dcf7ff;
 }
 
 .template-strip {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
 }
 
 .tpl-btn {
@@ -554,10 +737,10 @@ input[type='range'] {
   align-items: center;
   gap: 5px;
   padding: 5px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--border-subtle);
-  background: #0b1726;
-  color: #cbd5e1;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--dcs-border-subtle);
+  background: var(--dcs-bg-well);
+  color: var(--dcs-text-secondary);
   font-size: 10.5px;
   font-weight: 600;
   cursor: pointer;
@@ -568,42 +751,45 @@ input[type='range'] {
 }
 
 .tpl-btn.is-selected {
-  border-color: var(--accent-cyan);
-  background: rgba(56, 189, 248, 0.16);
-  color: #f0f9ff;
+  border-color: var(--dcs-hud);
+  background: var(--dcs-hud-dim);
+  color: #e6fff0;
 }
 
 .tpl-btn-danger {
-  border-color: rgba(239, 68, 68, 0.45);
+  border-color: rgba(232, 83, 83, 0.42);
 }
 
 .tpl-btn-danger.is-selected {
-  border-color: #f87171;
-  background: rgba(239, 68, 68, 0.22);
+  border-color: var(--dcs-red);
+  background: var(--dcs-red-dim);
+  color: #fee2e2;
 }
 
 .tpl-badge {
-  font-size: 9px;
-  font-family: ui-monospace, monospace;
+  font-size: 8.5px;
+  font-family: var(--font-mono);
   padding: 1px 4px;
-  border-radius: 3px;
-  background: rgba(148, 163, 184, 0.2);
-  color: #e2e8f0;
+  border-radius: var(--radius-xs);
+  background: rgba(142, 161, 178, 0.16);
+  border: 1px solid var(--dcs-border-subtle);
+  color: var(--dcs-text-primary);
   flex-shrink: 0;
 }
 
 .cm-host {
   flex: 1;
   min-height: 150px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
-  border: 1px solid var(--border-subtle);
+  border: 1px solid var(--dcs-border-metal);
+  background: var(--dcs-bg-mfd);
   user-select: text;
 }
 
 .workbench-actions {
   display: flex;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
@@ -612,8 +798,8 @@ input[type='range'] {
 .btn-danger {
   height: 30px;
   padding: 0 10px;
-  border-radius: 6px;
-  font-size: 11.5px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
   font-weight: 700;
   cursor: pointer;
   border: 1px solid transparent;
@@ -621,28 +807,21 @@ input[type='range'] {
 
 .btn-primary {
   flex: 1;
-  background: linear-gradient(135deg, #0284c7, #0ea5e9);
-  color: #ffffff;
-}
-
-.btn-primary:hover {
-  filter: brightness(1.1);
+  background: #146c43;
+  border-color: var(--dcs-hud);
+  color: #ebfff3;
 }
 
 .btn-ghost {
-  background: #0e1e31;
-  border-color: var(--border-subtle);
-  color: #cbd5e1;
+  background: var(--dcs-bg-card);
+  border-color: var(--dcs-border-metal);
+  color: var(--dcs-text-primary);
 }
 
 .btn-danger {
-  background: rgba(185, 28, 28, 0.35);
-  border-color: rgba(248, 113, 113, 0.65);
+  background: rgba(136, 28, 28, 0.48);
+  border-color: rgba(232, 83, 83, 0.65);
   color: #fecaca;
-}
-
-.btn-danger:hover {
-  background: rgba(220, 38, 38, 0.55);
 }
 
 .workbench-diagnostics {
@@ -654,37 +833,38 @@ input[type='range'] {
 .diag-meta-row {
   display: flex;
   justify-content: space-between;
-  font-size: 10.5px;
-  font-family: ui-monospace, monospace;
-  color: var(--text-secondary);
+  font-size: 10px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--dcs-text-secondary);
 }
 
 .diag-box {
-  padding: 7px 8px;
-  border-radius: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
   line-height: 1.4;
 }
 
 .diag-ok {
-  background: rgba(6, 78, 59, 0.45);
-  border: 1px solid rgba(16, 185, 129, 0.55);
-  color: #d1fae5;
+  background: rgba(10, 54, 34, 0.62);
+  border: 1px solid var(--dcs-border-active);
+  color: #d6fce6;
 }
 
 .diag-err {
-  background: rgba(127, 29, 29, 0.52);
-  border: 1px solid rgba(248, 113, 113, 0.65);
+  background: rgba(82, 20, 20, 0.65);
+  border: 1px solid rgba(232, 83, 83, 0.65);
   color: #fee2e2;
 }
 
 .diag-neutral {
-  background: rgba(15, 29, 46, 0.65);
-  border: 1px solid var(--border-subtle);
-  color: #94a3b8;
+  background: var(--dcs-bg-well);
+  border: 1px solid var(--dcs-border-subtle);
+  color: var(--dcs-text-secondary);
 }
 
-/* ==================== 移动端触控双摇杆 HUD ==================== */
+/* ==================== 移动端轻量 GPU 双摇杆（去 conic-gradient / 去重阴影，极低光栅开销） ==================== */
 .touch-joystick-layer {
   position: absolute;
   inset: 0;
@@ -698,8 +878,9 @@ input[type='range'] {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   pointer-events: auto;
+  contain: layout style paint;
 }
 
 .joystick-left {
@@ -713,30 +894,31 @@ input[type='range'] {
 .joystick-caption {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(6, 15, 26, 0.78);
-  border: 1px solid rgba(56, 189, 248, 0.34);
-  font-size: 10px;
-  font-weight: 600;
-  color: #cbd5e1;
+  gap: 5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: rgba(7, 12, 16, 0.72);
+  border: 1px solid rgba(130, 162, 184, 0.32);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: #b4c8d8;
   white-space: nowrap;
 }
 
 .joystick-readout {
-  color: #38f59a;
-  font-family: ui-monospace, monospace;
+  color: var(--dcs-hud);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .joystick-pad {
   position: relative;
-  width: 136px;
-  height: 136px;
+  width: 118px;
+  height: 118px;
   border-radius: 50%;
-  background: radial-gradient(circle at center, rgba(14, 30, 48, 0.42) 0%, rgba(7, 17, 29, 0.76) 72%, rgba(56, 189, 248, 0.14) 100%);
-  border: 1.5px solid rgba(56, 189, 248, 0.52);
-  box-shadow: 0 0 18px rgba(4, 15, 28, 0.65), inset 0 0 14px rgba(56, 189, 248, 0.12);
+  background: rgba(8, 16, 22, 0.42);
+  border: 1.5px solid rgba(136, 174, 196, 0.48);
   touch-action: none;
   cursor: grab;
   display: flex;
@@ -744,15 +926,25 @@ input[type='range'] {
   justify-content: center;
 }
 
-.joystick-pad:active {
+.joystick-pad:active,
+.joystick-pad[data-active='true'] {
   cursor: grabbing;
-  border-color: #38f59a;
+  border-color: var(--dcs-hud);
+  background: rgba(10, 26, 20, 0.54);
+}
+
+.joystick-ring-inner {
+  position: absolute;
+  inset: 22%;
+  border-radius: 50%;
+  border: 1px dashed rgba(57, 255, 136, 0.28);
+  pointer-events: none;
 }
 
 .joystick-cross-h,
 .joystick-cross-v {
   position: absolute;
-  background: rgba(56, 189, 248, 0.24);
+  background: rgba(130, 165, 188, 0.24);
   pointer-events: none;
 }
 
@@ -768,22 +960,22 @@ input[type='range'] {
   width: 1px;
 }
 
-/* 82% 加力阈值标线（从顶端往下约 18% 行程处） */
 .joystick-ab-detent {
   position: absolute;
-  left: 24%;
-  right: 24%;
-  top: 26%;
+  left: 22%;
+  right: 22%;
+  top: 25%;
   height: 1.5px;
-  background: rgba(245, 158, 11, 0.75);
+  background: var(--dcs-amber);
   pointer-events: none;
 }
 
 .axis-tag {
   position: absolute;
-  font-size: 9px;
+  font-family: var(--font-mono);
+  font-size: 8px;
   font-weight: 700;
-  color: rgba(148, 180, 210, 0.78);
+  color: rgba(190, 214, 232, 0.8);
   pointer-events: none;
   line-height: 1;
 }
@@ -813,23 +1005,38 @@ input[type='range'] {
 }
 
 .joystick-knob {
-  width: 44px;
-  height: 44px;
+  position: relative;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
-  border: 2px solid #38bdf8;
-  background: radial-gradient(circle at 35% 30%, rgba(125, 211, 252, 0.75), rgba(14, 116, 144, 0.88));
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55), 0 0 10px rgba(56, 189, 248, 0.45);
+  border: 1.5px solid rgba(174, 224, 244, 0.85);
+  background: rgba(26, 48, 64, 0.92);
   pointer-events: none;
   will-change: transform;
 }
 
-.joystick-knob-left {
-  border-color: #38f59a;
-  background: radial-gradient(circle at 35% 30%, rgba(110, 231, 183, 0.72), rgba(6, 95, 70, 0.88));
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.55), 0 0 10px rgba(56, 245, 154, 0.4);
+.joystick-knob::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--dcs-cyan);
 }
 
-/* ==================== 竖屏切换横屏引导蒙层 ==================== */
+.joystick-knob-left {
+  border-color: rgba(114, 245, 168, 0.85);
+  background: rgba(18, 48, 34, 0.92);
+}
+
+.joystick-knob-left::after {
+  background: var(--dcs-hud);
+}
+
+/* ==================== 390x844 竖屏引导蒙层 ==================== */
 .portrait-prompt-overlay {
   position: absolute;
   inset: 0;
@@ -838,47 +1045,54 @@ input[type='range'] {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background: rgba(4, 11, 20, 0.8);
-  backdrop-filter: blur(8px);
+  background: rgba(5, 9, 14, 0.88);
 }
 
 .portrait-prompt-card {
-  width: min(340px, 92%);
-  background: rgba(11, 22, 36, 0.96);
-  border: 1px solid rgba(56, 189, 248, 0.5);
-  border-radius: 12px;
-  padding: 18px 16px;
+  width: min(326px, 92%);
+  background: #0d141c;
+  border: 1px solid var(--dcs-border-metal);
+  border-top: 2px solid var(--dcs-hud);
+  border-radius: var(--radius-md);
+  padding: 20px 18px 18px;
   text-align: center;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 10px;
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+}
+
+.portrait-prompt-eyebrow {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--dcs-hud);
 }
 
 .portrait-prompt-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 10px;
+  width: 56px;
+  height: 36px;
+  border-radius: var(--radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 24px;
-  color: #38bdf8;
-  background: rgba(56, 189, 248, 0.14);
-  border: 1px solid rgba(56, 189, 248, 0.4);
+  font-size: 20px;
+  color: var(--dcs-hud);
+  background: var(--dcs-bg-mfd);
+  border: 1.5px solid var(--dcs-border-active);
 }
 
 .portrait-prompt-card h3 {
   font-size: 15px;
   font-weight: 700;
-  color: #f1f5f9;
+  color: var(--dcs-text-primary);
 }
 
 .portrait-prompt-card p {
   font-size: 12px;
-  line-height: 1.5;
-  color: #94a3b8;
+  line-height: 1.55;
+  color: var(--dcs-text-secondary);
 }
 
 .portrait-prompt-actions {
@@ -888,76 +1102,78 @@ input[type='range'] {
   margin-top: 4px;
 }
 
-/* ==================== 移动端横屏响应式适配 ==================== */
+/* ==================== 844x390 手机横屏 & 390x844 竖屏精细呼吸感适配 ==================== */
 @media (max-width: 980px), (max-height: 480px) {
-  :root {
-    --topbar-h: 38px;
-  }
-
-  .top-bar {
-    padding: 0 max(8px, env(safe-area-inset-right)) 0 max(8px, env(safe-area-inset-left));
+  .floating-top-bar {
+    top: max(6px, env(safe-area-inset-top));
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
     gap: 5px;
   }
 
-  .brand-mark span:last-child {
-    display: none;
-  }
-
-  .scenario-select {
-    max-width: 155px;
-    height: 26px;
-    font-size: 11px;
-  }
-
-  .top-btn {
+  .pill-select,
+  .pill-btn {
     height: 25px;
     padding: 0 7px;
-    font-size: 10.5px;
-  }
-
-  .seg-btn {
-    height: 21px;
-    padding: 0 6px;
     font-size: 10px;
   }
 
-  .side-dock {
-    width: 315px;
+  .pill-select {
+    max-width: 124px;
   }
 
-  .hotkey-hint {
-    display: none;
+  .mission-pill {
+    height: 24px;
+    max-width: 240px;
+    padding: 0 7px;
+    gap: 5px;
   }
 
-  .osc-canvas-wrap {
-    height: 120px;
+  .mission-hint {
+    font-size: 9.5px;
+  }
+
+  .pilot-action-bar {
+    bottom: max(8px, env(safe-area-inset-bottom));
+    gap: 4px;
+    padding: 2px;
+  }
+
+  .action-pill {
+    height: 25px;
+    padding: 0 8px;
+    font-size: 9.5px;
   }
 
   .joystick-cluster {
     bottom: max(8px, env(safe-area-inset-bottom));
-    gap: 3px;
   }
 
   .joystick-left {
-    left: max(10px, env(safe-area-inset-left));
+    left: max(12px, env(safe-area-inset-left));
   }
 
   .joystick-right {
-    right: max(10px, env(safe-area-inset-right));
+    right: max(12px, env(safe-area-inset-right));
   }
 
   .joystick-pad {
-    width: 112px;
-    height: 112px;
+    width: 104px;
+    height: 104px;
   }
 
   .joystick-knob {
-    width: 36px;
-    height: 36px;
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (max-width: 560px) {
+  .mission-pill {
+    display: none;
   }
 
-  .joystick-caption {
-    font-size: 9px;
-    padding: 1px 6px;
+  .pilot-action-bar {
+    bottom: max(128px, calc(env(safe-area-inset-bottom) + 122px));
   }
 }

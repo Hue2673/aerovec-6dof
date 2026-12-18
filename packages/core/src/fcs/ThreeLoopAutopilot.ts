@@ -86,7 +86,7 @@ export class ThreeLoopAutopilot {
   private filteredAyMS2 = 0;
   private filterInitialized = false;
 
-  // 热路径预分配工作区（零堆分配）
+  // 热路径预分配工作区与不变气动/燃气舵常量缓存（零堆分配）
   private readonly finWingSpec: {
     readonly aspectRatio: number;
     readonly halfChordSweepRad: number;
@@ -95,6 +95,31 @@ export class ThreeLoopAutopilot {
     readonly waveDragPeak: number;
     readonly oswaldE: number;
   };
+  private readonly refS: number;
+  private readonly refD: number;
+  private readonly refSRefD2Cmq: number;
+  private readonly refSRefD2Cnr: number;
+  private readonly areaScale: number;
+  private readonly nielsenBW: number;
+  private readonly cnAlphaBody: number;
+  private readonly cnDeltaFactor: number;
+  private readonly rollArmFactor: number;
+  private readonly maxPitchRad: number;
+  private readonly maxYawRad: number;
+  private readonly vaneCount: number;
+  private readonly vaneUnitFx: Float64Array;
+  private readonly vaneUnitFy: Float64Array;
+  private readonly vaneUnitFz: Float64Array;
+  private readonly vanePosX: Float64Array;
+  private readonly vanePosY: Float64Array;
+  private readonly vanePosZ: Float64Array;
+  private readonly vaneLiftGainK: Float64Array;
+  private readonly vaneMinPos: Float64Array;
+  private readonly vaneMaxPos: Float64Array;
+  private readonly vaneValid: Uint8Array;
+  private readonly vaneMxUnit: Float64Array;
+  private readonly vaneMyUnit: Float64Array;
+  private readonly vaneMzUnit: Float64Array;
   private readonly channelScratch = { uPos: 0, nextInt: 0 };
 
   public readonly output: ThreeLoopAutopilotOutput;
@@ -105,7 +130,8 @@ export class ThreeLoopAutopilot {
     this.targetBandwidthRadS = config.targetBandwidthRadS ?? 11.0;
     this.innerDampingRatio = config.innerDampingRatio ?? 0.85;
 
-    const fin = config.vehicle.slenderBodyAero.finSet;
+    const aero = config.vehicle.slenderBodyAero;
+    const fin = aero.finSet;
     this.finWingSpec = {
       aspectRatio: fin.aspectRatio,
       halfChordSweepRad: fin.halfChordSweepRad,
@@ -115,7 +141,61 @@ export class ThreeLoopAutopilot {
       oswaldE: 0.8
     };
 
-    const vaneCount = config.engineAsset?.jetVanes?.vanes.length ?? 0;
+    this.refS = aero.refAreaM2;
+    this.refD = config.vehicle.refGeometry.d ?? config.vehicle.refGeometry.cbar;
+    this.refSRefD2Cmq = this.refS * this.refD * this.refD * aero.cmq;
+    this.refSRefD2Cnr = this.refS * this.refD * this.refD * aero.cnr;
+    this.areaScale = fin.exposedAreaM2 / this.refS;
+    this.nielsenBW = fin.kWingOnBody + fin.kBodyOnWing;
+    this.cnAlphaBody = 2.0 * (aero.baseAreaM2 / this.refS);
+    this.cnDeltaFactor = this.areaScale * fin.kControlTotal * fin.finControlAreaRatio;
+    this.rollArmFactor = this.refS * fin.rollMomentArmM;
+    this.maxPitchRad = Math.min(
+      Math.abs(config.vehicle.finActuators.pitch.minPos),
+      Math.abs(config.vehicle.finActuators.pitch.maxPos)
+    );
+    this.maxYawRad = Math.min(
+      Math.abs(config.vehicle.finActuators.yaw.minPos),
+      Math.abs(config.vehicle.finActuators.yaw.maxPos)
+    );
+
+    const vanes = config.engineAsset?.jetVanes?.vanes;
+    const vaneCount = vanes?.length ?? 0;
+    this.vaneCount = vaneCount;
+    this.vaneUnitFx = new Float64Array(vaneCount);
+    this.vaneUnitFy = new Float64Array(vaneCount);
+    this.vaneUnitFz = new Float64Array(vaneCount);
+    this.vanePosX = new Float64Array(vaneCount);
+    this.vanePosY = new Float64Array(vaneCount);
+    this.vanePosZ = new Float64Array(vaneCount);
+    this.vaneLiftGainK = new Float64Array(vaneCount);
+    this.vaneMinPos = new Float64Array(vaneCount);
+    this.vaneMaxPos = new Float64Array(vaneCount);
+    this.vaneValid = new Uint8Array(vaneCount);
+    this.vaneMxUnit = new Float64Array(vaneCount);
+    this.vaneMyUnit = new Float64Array(vaneCount);
+    this.vaneMzUnit = new Float64Array(vaneCount);
+
+    if (vanes) {
+      for (let i = 0; i < vaneCount; i++) {
+        const v = vanes[i]!;
+        const fNorm = Math.hypot(v.forceAxis[0], v.forceAxis[1], v.forceAxis[2]);
+        if (fNorm > 1e-12) {
+          const invF = 1 / fNorm;
+          this.vaneUnitFx[i] = v.forceAxis[0] * invF;
+          this.vaneUnitFy[i] = v.forceAxis[1] * invF;
+          this.vaneUnitFz[i] = v.forceAxis[2] * invF;
+          this.vaneValid[i] = 1;
+        }
+        this.vanePosX[i] = v.positionM[0];
+        this.vanePosY[i] = v.positionM[1];
+        this.vanePosZ[i] = v.positionM[2];
+        this.vaneLiftGainK[i] = v.liftGainK;
+        this.vaneMinPos[i] = v.actuator.minPos;
+        this.vaneMaxPos[i] = v.actuator.maxPos;
+      }
+    }
+
     this.output = {
       deltaECmdRad: 0,
       deltaRCmdRad: 0,
@@ -248,67 +328,74 @@ export class ThreeLoopAutopilot {
     const Ixx = Math.max(input.inertiaDiagKgM2[0]!, 0.05);
     const Iyy = Math.max(input.inertiaDiagKgM2[1]!, 1);
     const Izz = Math.max(input.inertiaDiagKgM2[2]!, 1);
-    const refS = aero.refAreaM2;
-    const refD = this.vehicle.refGeometry.d ?? this.vehicle.refGeometry.cbar;
+    const refS = this.refS;
     const cgX = input.cgM ? input.cgM[0]! : input.cgXM;
     const cgY = input.cgM ? input.cgM[1]! : 0;
     const cgZ = input.cgM ? input.cgM[2]! : 0;
 
     // 1. 在线估算瞬时弹体气动导数 (Z_alpha, M_alpha, M_q, M_delta_aero)
     const wingSlope = compute3DWingLiftSlope(input.mach, this.finWingSpec);
-    const areaScale = fin.exposedAreaM2 / refS;
-    const nielsenBW = fin.kWingOnBody + fin.kBodyOnWing;
-
-    const cnAlphaBody = 2.0 * (aero.baseAreaM2 / refS);
-    const cnAlphaFin = wingSlope * areaScale * nielsenBW;
-    const cnAlphaTotal = cnAlphaBody + cnAlphaFin;
-
-    const cnDeltaFin = wingSlope * areaScale * fin.kControlTotal * fin.finControlAreaRatio;
+    const cnAlphaFin = wingSlope * this.areaScale * this.nielsenBW;
+    const cnAlphaTotal = this.cnAlphaBody + cnAlphaFin;
+    const cnDeltaFin = wingSlope * this.cnDeltaFactor;
 
     const armBody = aero.bodyCpFromRefM - cgX;
     const armFin = fin.cpFromRefM - cgX; // < 0 (尾翼在质心后)
 
+    const qbarS = qbar * refS;
     // 法向力导数 Z_alpha > 0 (m/(s^2*rad))
-    const zAlpha = (qbar * refS * cnAlphaTotal) / m;
+    const zAlpha = (qbarS * cnAlphaTotal) / m;
 
     // 静稳定恢复刚度 M_alpha > 0 (1/s^2)（正迎角产生低头恢复力矩）
-    const momentAlphaSlope = qbar * refS * (cnAlphaFin * (-armFin) - cnAlphaBody * armBody);
+    const momentAlphaSlope = qbarS * (cnAlphaFin * (-armFin) - this.cnAlphaBody * armBody);
     const mAlphaY = Math.max(momentAlphaSlope / Iyy, 4.0);
     const mAlphaZ = Math.max(momentAlphaSlope / Izz, 4.0);
 
     // 气动旋转阻尼导数 (< 0)
-    const vEff = Math.max(V, aero.vMinMS);
-    const mRateY = (qbar * refS * refD * refD * aero.cmq) / (2 * vEff * Iyy);
-    const mRateZ = (qbar * refS * refD * refD * aero.cnr) / (2 * vEff * Izz);
+    const inv2VEff = 0.5 / Math.max(V, aero.vMinMS);
+    const mRateY = (qbar * this.refSRefD2Cmq * inv2VEff) / Iyy;
+    const mRateZ = (qbar * this.refSRefD2Cnr * inv2VEff) / Izz;
 
     // 气动舵面单位偏转角加速度 > 0
-    const mAeroCtrlY = (qbar * refS * (-armFin) * cnDeltaFin) / Iyy;
-    const mAeroCtrlZ = (qbar * refS * (-armFin) * cnDeltaFin) / Izz;
+    const aeroMomentPerRad = qbarS * (-armFin) * cnDeltaFin;
+    const mAeroCtrlY = aeroMomentPerRad / Iyy;
+    const mAeroCtrlZ = aeroMomentPerRad / Izz;
 
-    // 2. 若装有燃气舵且火箭正在燃烧，按真实 (positionM - cgM) × forceAxis 累加力矩效能（熄火瞬间 thrustN === 0 自动清零）
+    // 2. 若装有燃气舵且火箭正在燃烧，单遍计算并缓存 (positionM - cgM) × unitForceAxis（供效能与混控复用）
     let mVaneCtrlY = 0;
     let mVaneCtrlZ = 0;
-    const jvCfg = this.engineAsset?.jetVanes;
-    if (jvCfg && input.rocketThrustN > 10 && jvCfg.vanes.length >= 4) {
-      for (let i = 0; i < jvCfg.vanes.length; i++) {
-        const v = jvCfg.vanes[i]!;
-        const fNorm = Math.hypot(v.forceAxis[0], v.forceAxis[1], v.forceAxis[2]);
-        if (fNorm <= 1e-12) continue;
-        const invF = 1 / fNorm;
-        const fx = v.forceAxis[0] * invF;
-        const fy = v.forceAxis[1] * invF;
-        const fz = v.forceAxis[2] * invF;
-        const rx = v.positionM[0] - cgX;
-        const ry = v.positionM[1] - cgY;
-        const rz = v.positionM[2] - cgZ;
+    const vaneCount = this.vaneCount;
+    const hasActiveVanes = vaneCount > 0 && input.rocketThrustN > 10;
+    if (hasActiveVanes) {
+      const thrustN = input.rocketThrustN;
+      const includeInCtrlEff = vaneCount >= 4;
+      for (let i = 0; i < vaneCount; i++) {
+        if (!this.vaneValid[i]) {
+          this.vaneMxUnit[i] = 0;
+          this.vaneMyUnit[i] = 0;
+          this.vaneMzUnit[i] = 0;
+          continue;
+        }
+        const fx = this.vaneUnitFx[i]!;
+        const fy = this.vaneUnitFy[i]!;
+        const fz = this.vaneUnitFz[i]!;
+        const rx = this.vanePosX[i]! - cgX;
+        const ry = this.vanePosY[i]! - cgY;
+        const rz = this.vanePosZ[i]! - cgZ;
+        const mxUnit = ry * fz - rz * fy;
         const myUnit = rz * fx - rx * fz;
         const mzUnit = rx * fy - ry * fx;
-        const fPerRad = v.liftGainK * input.rocketThrustN;
-        if (Math.abs(myUnit) > 1e-6) {
-          mVaneCtrlY += (Math.abs(myUnit) * fPerRad) / Iyy;
-        }
-        if (Math.abs(mzUnit) > 1e-6) {
-          mVaneCtrlZ += (Math.abs(mzUnit) * fPerRad) / Izz;
+        this.vaneMxUnit[i] = mxUnit;
+        this.vaneMyUnit[i] = myUnit;
+        this.vaneMzUnit[i] = mzUnit;
+        if (includeInCtrlEff) {
+          const fPerRad = this.vaneLiftGainK[i]! * thrustN;
+          if (Math.abs(myUnit) > 1e-6) {
+            mVaneCtrlY += (Math.abs(myUnit) * fPerRad) / Iyy;
+          }
+          if (Math.abs(mzUnit) > 1e-6) {
+            mVaneCtrlZ += (Math.abs(mzUnit) * fPerRad) / Izz;
+          }
         }
       }
     }
@@ -329,15 +416,6 @@ export class ThreeLoopAutopilot {
       this.filteredAyMS2 += alphaF * (rawAy - this.filteredAyMS2);
     }
 
-    const maxPitchRad = Math.min(
-      Math.abs(this.vehicle.finActuators.pitch.minPos),
-      Math.abs(this.vehicle.finActuators.pitch.maxPos)
-    );
-    const maxYawRad = Math.min(
-      Math.abs(this.vehicle.finActuators.yaw.minPos),
-      Math.abs(this.vehicle.finActuators.yaw.maxPos)
-    );
-
     // 俯仰通道三回路求解（a_n = -a_z > 0 向上，uPitch = -deltaE）
     this.solveChannel(
       -input.command.normalAccelCmdMS2,
@@ -348,7 +426,7 @@ export class ThreeLoopAutopilot {
       mAlphaY,
       mRateY,
       totalCtrlY,
-      maxPitchRad,
+      this.maxPitchRad,
       dt,
       this.pitchInt
     );
@@ -369,7 +447,7 @@ export class ThreeLoopAutopilot {
       mAlphaZ,
       mRateZ,
       totalCtrlZ,
-      maxYawRad,
+      this.maxYawRad,
       dt,
       this.yawInt
     );
@@ -381,8 +459,7 @@ export class ThreeLoopAutopilot {
     );
 
     // 滚转稳定阻尼回路（deltaA > 0 右滚）
-    const rollCtrlEff =
-      (qbar * refS * refD * cnDeltaFin * (fin.rollMomentArmM / refD)) / Ixx;
+    const rollCtrlEff = (qbar * this.rollArmFactor * cnDeltaFin) / Ixx;
     const kpRoll = clampValue(12.0 / Math.max(rollCtrlEff, 20.0), 0.015, 0.25);
     const deltaA = clampValue(
       kpRoll * (input.command.rollRateCmdRadS - input.omegaBodyRadS[0]!),
@@ -394,34 +471,21 @@ export class ThreeLoopAutopilot {
     this.output.deltaRCmdRad = deltaR;
     this.output.deltaACmdRad = deltaA;
 
-    // 4. 燃气舵协同混控：按真实 (positionM - cgM) × forceAxis 极性动态推导俯仰、偏航与差动滚转符号
-    //    期望力矩符号约定：uPitch = -deltaE (+My 抬头), uYaw = -deltaR (+Mz 右偏), uRoll = +deltaA (+Mx 右滚)
+    // 4. 燃气舵协同混控：直接复用第 2 步缓存的 (positionM - cgM) × forceAxis 极性
     const vaneOut = this.output.jetVaneCmdsRad;
-    if (jvCfg && vaneOut.length > 0) {
-      if (input.rocketThrustN > 10) {
+    if (vaneCount > 0) {
+      if (hasActiveVanes) {
         const uPitchDesired = -deltaE;
         const uYawDesired = -deltaR;
         const uRollDesired = deltaA;
-        for (let i = 0; i < jvCfg.vanes.length; i++) {
-          const v = jvCfg.vanes[i]!;
-          const fNorm = Math.hypot(v.forceAxis[0], v.forceAxis[1], v.forceAxis[2]);
-          if (fNorm <= 1e-12) {
+        for (let i = 0; i < vaneCount; i++) {
+          if (!this.vaneValid[i]) {
             vaneOut[i] = 0;
             continue;
           }
-          const invF = 1 / fNorm;
-          const fx = v.forceAxis[0] * invF;
-          const fy = v.forceAxis[1] * invF;
-          const fz = v.forceAxis[2] * invF;
-          const rx = v.positionM[0] - cgX;
-          const ry = v.positionM[1] - cgY;
-          const rz = v.positionM[2] - cgZ;
-
-          // 单位正向舵偏产生的三轴力矩方向：m = r × forceAxis
-          const mxUnit = ry * fz - rz * fy;
-          const myUnit = rz * fx - rx * fz;
-          const mzUnit = rx * fy - ry * fx;
-
+          const mxUnit = this.vaneMxUnit[i]!;
+          const myUnit = this.vaneMyUnit[i]!;
+          const mzUnit = this.vaneMzUnit[i]!;
           let cmd = 0;
           if (Math.abs(myUnit) > 1e-6) {
             cmd += Math.sign(myUnit) * uPitchDesired;
@@ -432,7 +496,7 @@ export class ThreeLoopAutopilot {
           if (Math.abs(mxUnit) > 1e-6) {
             cmd += 0.5 * Math.sign(mxUnit) * uRollDesired;
           }
-          vaneOut[i] = clampValue(cmd, v.actuator.minPos, v.actuator.maxPos);
+          vaneOut[i] = clampValue(cmd, this.vaneMinPos[i]!, this.vaneMaxPos[i]!);
         }
       } else {
         vaneOut.fill(0);

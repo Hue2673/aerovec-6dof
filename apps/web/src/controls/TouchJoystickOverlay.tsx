@@ -13,7 +13,14 @@ export interface TouchJoystickOverlayProps {
   readonly pitchStick: number;
   readonly rollStick: number;
   readonly yawPedal: number;
-  readonly onControlInput: (patch: TouchJoystickOutput) => void;
+  /** commitUi=false 表示高频拖拽中（零 React 重渲染），commitUi=true 表示抬手提交同步 UI 状态 */
+  readonly onControlInput: (patch: TouchJoystickOutput, commitUi?: boolean) => void;
+}
+
+interface PadMetrics {
+  cx: number;
+  cy: number;
+  maxR: number;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -26,11 +33,21 @@ function applyDeadzone(v: number, dz = 0.04): number {
   return sign * ((Math.abs(v) - dz) / (1 - dz));
 }
 
+function measurePad(el: HTMLDivElement): PadMetrics {
+  const rect = el.getBoundingClientRect();
+  return {
+    cx: rect.left + rect.width * 0.5,
+    cy: rect.top + rect.height * 0.5,
+    maxR: Math.max(24, rect.width * 0.36)
+  };
+}
+
 /**
- * 移动端触控双摇杆 HUD：
- * - 左杆（油门 + 偏航/前轮转向）：纵向油门 [0, 1] 抬手保持（带 82% 加力刻度），横向偏航 [-1, +1] 松手自动回中；
+ * 移动端 DCS 军工刻度环双摇杆 HUD：
+ * - 左杆（油门 + 偏航/前轮转向）：纵向油门 [0, 1] 抬手保持（带 82% A/B 琥珀卡口），横向偏航 [-1, +1] 松手自动回中；
  * - 右杆（俯仰 + 滚转）：纵向俯仰 [-1, +1]（下拉抬头 / 上推低头）与横向滚转 [-1, +1] 松手自动回中；
- * - 使用独立 PointerId 捕获支持双手多点触控，直接操作 DOM transform 零高频 React 重渲染。
+ * - 单垫严格单指锁定（忽略同垫第二指覆盖）、监听 lostpointercapture 与隐藏自动回中防卡死；
+ * - pointerdown 缓存几何尺寸并仅切换 DOM data-active 属性，pointermove 零布局回流、零高频 React 重渲染。
  */
 export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
   visible,
@@ -44,17 +61,31 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
   const leftKnobRef = useRef<HTMLDivElement | null>(null);
   const leftThrottleLabelRef = useRef<HTMLSpanElement | null>(null);
   const leftPointerIdRef = useRef<number | null>(null);
+  const leftMetricsRef = useRef<PadMetrics | null>(null);
   const throttleValRef = useRef<number>(throttle);
 
   const rightBaseRef = useRef<HTMLDivElement | null>(null);
   const rightKnobRef = useRef<HTMLDivElement | null>(null);
   const rightReadoutRef = useRef<HTMLSpanElement | null>(null);
   const rightPointerIdRef = useRef<number | null>(null);
+  const rightMetricsRef = useRef<PadMetrics | null>(null);
 
   const cbRef = useRef(onControlInput);
   cbRef.current = onControlInput;
 
-  const setKnobTransform = (
+  const setKnobTransformWithMaxR = (
+    knob: HTMLDivElement | null,
+    maxR: number,
+    normX: number,
+    normY: number
+  ) => {
+    if (!knob) return;
+    const tx = normX * maxR;
+    const ty = normY * maxR;
+    knob.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`;
+  };
+
+  const setKnobTransformFromBase = (
     knob: HTMLDivElement | null,
     base: HTMLDivElement | null,
     normX: number,
@@ -62,18 +93,52 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
   ) => {
     if (!knob || !base) return;
     const maxR = Math.max(24, base.clientWidth * 0.36);
-    const tx = normX * maxR;
-    const ty = normY * maxR;
-    knob.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0)`;
+    setKnobTransformWithMaxR(knob, maxR, normX, normY);
   };
 
-  // 当外部（滑块/场景重置/键盘）更新油门或杆量时同步摇杆球位置
+  useEffect(() => {
+    if (!visible) {
+      let needsZeroYaw = false;
+      let needsZeroStick = false;
+      if (leftPointerIdRef.current !== null) {
+        leftPointerIdRef.current = null;
+        leftMetricsRef.current = null;
+        leftBaseRef.current?.removeAttribute('data-active');
+        needsZeroYaw = true;
+      }
+      if (rightPointerIdRef.current !== null) {
+        rightPointerIdRef.current = null;
+        rightMetricsRef.current = null;
+        rightBaseRef.current?.removeAttribute('data-active');
+        needsZeroStick = true;
+      }
+      if (needsZeroYaw || needsZeroStick) {
+        cbRef.current(
+          {
+            ...(needsZeroYaw ? { yawPedal: 0 } : {}),
+            ...(needsZeroStick ? { pitchStick: 0, rollStick: 0 } : {})
+          },
+          true
+        );
+      }
+    }
+  }, [visible]);
+
+  useEffect(() => {
+    return () => {
+      if (leftPointerIdRef.current !== null || rightPointerIdRef.current !== null) {
+        leftPointerIdRef.current = null;
+        rightPointerIdRef.current = null;
+        cbRef.current({ yawPedal: 0, pitchStick: 0, rollStick: 0 }, true);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     throttleValRef.current = throttle;
     if (leftPointerIdRef.current === null) {
-      // throttle 1 -> top (-1), throttle 0 -> bottom (+1)
       const normY = 1 - 2 * clamp(throttle, 0, 1);
-      setKnobTransform(leftKnobRef.current, leftBaseRef.current, clamp(yawPedal, -1, 1), normY);
+      setKnobTransformFromBase(leftKnobRef.current, leftBaseRef.current, clamp(yawPedal, -1, 1), normY);
     }
     if (leftThrottleLabelRef.current) {
       const pct = Math.round(throttle * 100);
@@ -83,8 +148,7 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
 
   useEffect(() => {
     if (rightPointerIdRef.current === null) {
-      // pitchStick +1 (pull nose up) -> down (+1); rollStick +1 -> right (+1)
-      setKnobTransform(
+      setKnobTransformFromBase(
         rightKnobRef.current,
         rightBaseRef.current,
         clamp(rollStick, -1, 1),
@@ -92,45 +156,37 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
       );
     }
     if (rightReadoutRef.current) {
-      rightReadoutRef.current.textContent = `P ${pitchStick >= 0 ? '+' : ''}${pitchStick.toFixed(2)} · R ${rollStick >= 0 ? '+' : ''}${rollStick.toFixed(2)}`;
+      rightReadoutRef.current.textContent = `P ${pitchStick >= 0 ? '+' : ''}${pitchStick.toFixed(2)} R ${rollStick >= 0 ? '+' : ''}${rollStick.toFixed(2)}`;
     }
   }, [pitchStick, rollStick, visible]);
 
   if (!visible) return null;
 
   const updateLeftFromClient = (clientX: number, clientY: number) => {
-    const base = leftBaseRef.current;
-    if (!base) return;
-    const rect = base.getBoundingClientRect();
-    const cx = rect.left + rect.width * 0.5;
-    const cy = rect.top + rect.height * 0.5;
-    const maxR = Math.max(24, rect.width * 0.36);
+    const metrics = leftMetricsRef.current ?? (leftBaseRef.current ? measurePad(leftBaseRef.current) : null);
+    if (!metrics) return;
 
-    const nx = clamp((clientX - cx) / maxR, -1, 1);
-    const ny = clamp((clientY - cy) / maxR, -1, 1);
+    const nx = clamp((clientX - metrics.cx) / metrics.maxR, -1, 1);
+    const ny = clamp((clientY - metrics.cy) / metrics.maxR, -1, 1);
 
     const nextThrottle = clamp((1 - ny) * 0.5, 0, 1);
     const nextYaw = applyDeadzone(nx, 0.06);
     throttleValRef.current = nextThrottle;
 
-    setKnobTransform(leftKnobRef.current, base, nx, ny);
+    setKnobTransformWithMaxR(leftKnobRef.current, metrics.maxR, nx, ny);
     if (leftThrottleLabelRef.current) {
       const pct = Math.round(nextThrottle * 100);
       leftThrottleLabelRef.current.textContent = `${pct}%${nextThrottle > 0.82 ? ' A/B' : ''}`;
     }
-    cbRef.current({ throttle: nextThrottle, yawPedal: nextYaw });
+    cbRef.current({ throttle: nextThrottle, yawPedal: nextYaw }, false);
   };
 
   const updateRightFromClient = (clientX: number, clientY: number) => {
-    const base = rightBaseRef.current;
-    if (!base) return;
-    const rect = base.getBoundingClientRect();
-    const cx = rect.left + rect.width * 0.5;
-    const cy = rect.top + rect.height * 0.5;
-    const maxR = Math.max(24, rect.width * 0.36);
+    const metrics = rightMetricsRef.current ?? (rightBaseRef.current ? measurePad(rightBaseRef.current) : null);
+    if (!metrics) return;
 
-    let nx = (clientX - cx) / maxR;
-    let ny = (clientY - cy) / maxR;
+    let nx = (clientX - metrics.cx) / metrics.maxR;
+    let ny = (clientY - metrics.cy) / metrics.maxR;
     const mag = Math.hypot(nx, ny);
     if (mag > 1) {
       nx /= mag;
@@ -138,19 +194,21 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
     }
 
     const nextRoll = applyDeadzone(nx, 0.04);
-    // 真实战机驾驶杆方向：下拉 (+ny) 为拉杆抬头 (+pitchStick)，上推 (-ny) 为推杆低头 (-pitchStick)
     const nextPitch = applyDeadzone(ny, 0.04);
 
-    setKnobTransform(rightKnobRef.current, base, nx, ny);
+    setKnobTransformWithMaxR(rightKnobRef.current, metrics.maxR, nx, ny);
     if (rightReadoutRef.current) {
-      rightReadoutRef.current.textContent = `P ${nextPitch >= 0 ? '+' : ''}${nextPitch.toFixed(2)} · R ${nextRoll >= 0 ? '+' : ''}${nextRoll.toFixed(2)}`;
+      rightReadoutRef.current.textContent = `P ${nextPitch >= 0 ? '+' : ''}${nextPitch.toFixed(2)} R ${nextRoll >= 0 ? '+' : ''}${nextRoll.toFixed(2)}`;
     }
-    cbRef.current({ pitchStick: nextPitch, rollStick: nextRoll });
+    cbRef.current({ pitchStick: nextPitch, rollStick: nextRoll }, false);
   };
 
   const onLeftDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (leftPointerIdRef.current !== null) return;
     e.stopPropagation();
     leftPointerIdRef.current = e.pointerId;
+    leftMetricsRef.current = measurePad(e.currentTarget);
+    e.currentTarget.setAttribute('data-active', 'true');
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -168,7 +226,10 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
   const onLeftUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (leftPointerIdRef.current !== e.pointerId) return;
     e.stopPropagation();
+    const maxR = leftMetricsRef.current?.maxR ?? Math.max(24, (leftBaseRef.current?.clientWidth ?? 112) * 0.36);
     leftPointerIdRef.current = null;
+    leftMetricsRef.current = null;
+    e.currentTarget.removeAttribute('data-active');
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -176,15 +237,17 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
     } catch {
       // ignore
     }
-    // 油门保持当前推力，偏航自动回中
     const holdY = 1 - 2 * clamp(throttleValRef.current, 0, 1);
-    setKnobTransform(leftKnobRef.current, leftBaseRef.current, 0, holdY);
-    cbRef.current({ yawPedal: 0 });
+    setKnobTransformWithMaxR(leftKnobRef.current, maxR, 0, holdY);
+    cbRef.current({ throttle: throttleValRef.current, yawPedal: 0 }, true);
   };
 
   const onRightDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (rightPointerIdRef.current !== null) return;
     e.stopPropagation();
     rightPointerIdRef.current = e.pointerId;
+    rightMetricsRef.current = measurePad(e.currentTarget);
+    e.currentTarget.setAttribute('data-active', 'true');
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
@@ -202,7 +265,10 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
   const onRightUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (rightPointerIdRef.current !== e.pointerId) return;
     e.stopPropagation();
+    const maxR = rightMetricsRef.current?.maxR ?? Math.max(24, (rightBaseRef.current?.clientWidth ?? 112) * 0.36);
     rightPointerIdRef.current = null;
+    rightMetricsRef.current = null;
+    e.currentTarget.removeAttribute('data-active');
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -210,12 +276,11 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
     } catch {
       // ignore
     }
-    // 俯仰与滚转松手自动回中
-    setKnobTransform(rightKnobRef.current, rightBaseRef.current, 0, 0);
+    setKnobTransformWithMaxR(rightKnobRef.current, maxR, 0, 0);
     if (rightReadoutRef.current) {
-      rightReadoutRef.current.textContent = 'P +0.00 · R +0.00';
+      rightReadoutRef.current.textContent = 'P +0.00 R +0.00';
     }
-    cbRef.current({ pitchStick: 0, rollStick: 0 });
+    cbRef.current({ pitchStick: 0, rollStick: 0 }, true);
   };
 
   return (
@@ -223,7 +288,7 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
       {/* 左杆：油门（保持）+ 偏航（回中） */}
       <div className="joystick-cluster joystick-left">
         <div className="joystick-caption">
-          <span>油门 / 偏航</span>
+          <span>THR / YAW</span>
           <span className="joystick-readout" ref={leftThrottleLabelRef}>
             {Math.round(throttle * 100)}%
           </span>
@@ -239,7 +304,9 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
           onPointerMove={onLeftMove}
           onPointerUp={onLeftUp}
           onPointerCancel={onLeftUp}
+          onLostPointerCapture={onLeftUp}
         >
+          <div className="joystick-ring-inner" />
           <div className="joystick-cross-h" />
           <div className="joystick-cross-v" />
           <div className="joystick-ab-detent" title="82% 加力阈值" />
@@ -254,9 +321,9 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
       {/* 右杆：俯仰（下拉抬头）+ 滚转（左右压杆），松手回中 */}
       <div className="joystick-cluster joystick-right">
         <div className="joystick-caption">
-          <span>俯仰 / 滚转</span>
+          <span>STICK</span>
           <span className="joystick-readout" ref={rightReadoutRef}>
-            P +0.00 · R +0.00
+            P +0.00 R +0.00
           </span>
         </div>
         <div
@@ -270,13 +337,15 @@ export const TouchJoystickOverlay: React.FC<TouchJoystickOverlayProps> = ({
           onPointerMove={onRightMove}
           onPointerUp={onRightUp}
           onPointerCancel={onRightUp}
+          onLostPointerCapture={onRightUp}
         >
+          <div className="joystick-ring-inner" />
           <div className="joystick-cross-h" />
           <div className="joystick-cross-v" />
-          <span className="axis-tag axis-top">推低头</span>
-          <span className="axis-tag axis-bottom">拉抬头</span>
-          <span className="axis-tag axis-left">左滚</span>
-          <span className="axis-tag axis-right">右滚</span>
+          <span className="axis-tag axis-top">DN</span>
+          <span className="axis-tag axis-bottom">UP</span>
+          <span className="axis-tag axis-left">L</span>
+          <span className="axis-tag axis-right">R</span>
           <div ref={rightKnobRef} className="joystick-knob joystick-knob-right" />
         </div>
       </div>

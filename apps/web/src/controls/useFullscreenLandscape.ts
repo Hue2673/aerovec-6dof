@@ -3,6 +3,8 @@ import { useCallback, useEffect, useState } from 'react';
 interface OrientationWithLock {
   lock?: (orientation: 'landscape' | 'landscape-primary' | 'any') => Promise<void>;
   unlock?: () => void;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
 }
 
 interface FullscreenElementExt extends HTMLElement {
@@ -44,7 +46,8 @@ function getFullscreenSupported(): boolean {
 /**
  * 管理浏览器全屏切换与默认横屏锁定：
  * - 切入全屏时自动尝试通过 Screen Orientation API 锁定 landscape；
- * - 监听 fullscreenchange 与窗口方向变化，为移动端竖屏提示横屏提供实时状态。
+ * - ESC/系统手势退出全屏时同步复位 landscapeLocked 并解除方向锁定；
+ * - 同时监听 fullscreenchange、screen.orientation.change 与 resize，实时更新竖屏状态。
  */
 export function useFullscreenLandscape(): FullscreenLandscapeState {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(getFullscreenActive);
@@ -66,24 +69,37 @@ export function useFullscreenLandscape(): FullscreenLandscapeState {
     }
   }, []);
 
+  const unlockOrientationSafe = useCallback(() => {
+    try {
+      const orientation = typeof screen !== 'undefined'
+        ? (screen.orientation as unknown as OrientationWithLock | undefined)
+        : undefined;
+      orientation?.unlock?.();
+    } catch {
+      // ignore unlock errors
+    }
+    setLandscapeLocked(false);
+  }, []);
+
   const enterFullscreenLandscape = useCallback(async (): Promise<boolean> => {
     if (typeof document === 'undefined') return false;
     const el = document.documentElement as FullscreenElementExt;
-    let entered = false;
     try {
       if (el.requestFullscreen) {
         await el.requestFullscreen();
-        entered = true;
       } else if (el.webkitRequestFullscreen) {
         await el.webkitRequestFullscreen();
-        entered = true;
       }
     } catch {
-      entered = false;
+      // ignore rejection in headless/sandboxed environments
     }
-    await tryLockLandscape();
-    setIsFullscreen(getFullscreenActive() || entered);
-    return entered;
+    const active = getFullscreenActive();
+    if (active) {
+      await tryLockLandscape();
+    }
+    setIsFullscreen(active);
+    setIsPortrait(getPortraitState());
+    return active;
   }, [tryLockLandscape]);
 
   const exitFullscreen = useCallback(async (): Promise<void> => {
@@ -98,15 +114,9 @@ export function useFullscreenLandscape(): FullscreenLandscapeState {
     } catch {
       // ignore exit failure in headless/sandbox environments
     }
-    try {
-      const orientation = screen.orientation as unknown as OrientationWithLock | undefined;
-      orientation?.unlock?.();
-    } catch {
-      // ignore unlock errors
-    }
-    setLandscapeLocked(false);
+    unlockOrientationSafe();
     setIsFullscreen(getFullscreenActive());
-  }, []);
+  }, [unlockOrientationSafe]);
 
   const toggleFullscreen = useCallback(async (): Promise<void> => {
     if (getFullscreenActive()) {
@@ -117,32 +127,39 @@ export function useFullscreenLandscape(): FullscreenLandscapeState {
   }, [enterFullscreenLandscape, exitFullscreen]);
 
   useEffect(() => {
-    // 尝试在支持无手势横屏锁定的运行环境（如 Capacitor/PWA/WebView）默认锁定横屏
-    void tryLockLandscape();
-
     const onFsChange = () => {
       const active = getFullscreenActive();
       setIsFullscreen(active);
+      setIsPortrait(getPortraitState());
       if (active) {
         void tryLockLandscape();
+      } else {
+        unlockOrientationSafe();
       }
     };
     const onResize = () => {
       setIsPortrait(getPortraitState());
     };
 
+    const orientation =
+      typeof screen !== 'undefined'
+        ? (screen.orientation as unknown as OrientationWithLock | undefined)
+        : undefined;
+
     document.addEventListener('fullscreenchange', onFsChange);
     document.addEventListener('webkitfullscreenchange', onFsChange);
     window.addEventListener('resize', onResize);
     window.addEventListener('orientationchange', onResize);
+    orientation?.addEventListener?.('change', onResize);
 
     return () => {
       document.removeEventListener('fullscreenchange', onFsChange);
       document.removeEventListener('webkitfullscreenchange', onFsChange);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('orientationchange', onResize);
+      orientation?.removeEventListener?.('change', onResize);
     };
-  }, [tryLockLandscape]);
+  }, [tryLockLandscape, unlockOrientationSafe]);
 
   return {
     isFullscreen,

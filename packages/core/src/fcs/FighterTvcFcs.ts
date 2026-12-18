@@ -92,6 +92,10 @@ export class FighterTvcFcs {
   private readonly evalPlus: TvcNozzleEvaluation = createTvcNozzleEvaluation();
   private readonly evalMinus: TvcNozzleEvaluation = createTvcNozzleEvaluation();
   private readonly tmpDeflPerUnit: Float64Array[];
+  /** 预计算单位毛推力下各喷口轴的中心差分力导数 dF_unit/d_delta (3 * M) 与铰接点位置 (3 * M) */
+  private readonly axisUnitForceDeriv: Float64Array;
+  private readonly axisHingePos: Float64Array;
+  private readonly axisUnitIndex: Int32Array;
   private readonly BMat: Float64Array; // 3 x M
   private readonly AMat: Float64Array; // M x M
   private readonly rhsVec: Float64Array; // M
@@ -117,20 +121,47 @@ export class FighterTvcFcs {
     this.totalNozzleAxes = totalAxes;
     this.tmpDeflPerUnit = tmpDefls;
 
-    this.axisLimitsMin = new Float64Array(Math.max(1, totalAxes));
-    this.axisLimitsMax = new Float64Array(Math.max(1, totalAxes));
+    const mDim = Math.max(1, totalAxes);
+    this.axisLimitsMin = new Float64Array(mDim);
+    this.axisLimitsMax = new Float64Array(mDim);
+    this.axisUnitForceDeriv = new Float64Array(3 * mDim);
+    this.axisHingePos = new Float64Array(3 * mDim);
+    this.axisUnitIndex = new Int32Array(mDim);
+
+    const zeroCg = new Float64Array(3);
+    const eps = 1e-4;
+    const inv2Eps = 0.5 / eps;
     let k = 0;
     for (let i = 0; i < units.length; i++) {
       const nz = units[i]!.nozzle;
+      const defl = tmpDefls[i]!;
+      defl.fill(0);
+      const hx = nz.hingePoint[0]!;
+      const hy = nz.hingePoint[1]!;
+      const hz = nz.hingePoint[2]!;
       for (let j = 0; j < nz.axisCount; j++) {
         const spec = nz.getAxisSpec(j);
         this.axisLimitsMin[k] = spec.minPos;
         this.axisLimitsMax[k] = spec.maxPos;
+        this.axisUnitIndex[k] = i;
+        this.axisHingePos[k * 3] = hx;
+        this.axisHingePos[k * 3 + 1] = hy;
+        this.axisHingePos[k * 3 + 2] = hz;
+
+        // 喷口推力矢量严格与毛推力线性成比例，构造期预计算单位推力力导数，运行时按 (r_hinge - r_cg) × (F_gross * dF_unit) 精确合成
+        defl[j] = eps;
+        nz.evaluateInPlace(1.0, defl, zeroCg, this.evalPlus);
+        defl[j] = -eps;
+        nz.evaluateInPlace(1.0, defl, zeroCg, this.evalMinus);
+        defl[j] = 0;
+
+        this.axisUnitForceDeriv[k * 3] = (this.evalPlus.forceBodyN[0]! - this.evalMinus.forceBodyN[0]!) * inv2Eps;
+        this.axisUnitForceDeriv[k * 3 + 1] = (this.evalPlus.forceBodyN[1]! - this.evalMinus.forceBodyN[1]!) * inv2Eps;
+        this.axisUnitForceDeriv[k * 3 + 2] = (this.evalPlus.forceBodyN[2]! - this.evalMinus.forceBodyN[2]!) * inv2Eps;
         k++;
       }
     }
 
-    const mDim = Math.max(1, totalAxes);
     this.BMat = new Float64Array(3 * mDim);
     this.AMat = new Float64Array(mDim * mDim);
     this.rhsVec = new Float64Array(mDim);
@@ -208,12 +239,34 @@ export class FighterTvcFcs {
   }
 
   /**
-   * 零堆分配原地列主元高斯消元求解 AMat * solVec = rhsVec（直接改写预分配工作区）。
+   * 零堆分配原地列主元高斯消元求解 AMat * solVec = rhsVec（含 1x1 与 2x2 解析闭式快路径）。
    */
   private solveLinearInPlace(n: number): boolean {
     const M = this.AMat;
     const rhs = this.rhsVec;
     const x = this.solVec;
+
+    if (n === 1) {
+      const a00 = M[0]!;
+      if (Math.abs(a00) <= 1e-18 || !Number.isFinite(a00)) return false;
+      x[0] = rhs[0]! / a00;
+      return true;
+    }
+
+    if (n === 2) {
+      const a00 = M[0]!;
+      const a01 = M[1]!;
+      const a10 = M[2]!;
+      const a11 = M[3]!;
+      const det = a00 * a11 - a01 * a10;
+      if (Math.abs(det) <= 1e-18 || !Number.isFinite(det)) return false;
+      const invDet = 1 / det;
+      const b0 = rhs[0]!;
+      const b1 = rhs[1]!;
+      x[0] = (a11 * b0 - a01 * b1) * invDet;
+      x[1] = (-a10 * b0 + a00 * b1) * invDet;
+      return true;
+    }
 
     for (let col = 0; col < n; col++) {
       let pivotRow = col;
@@ -262,7 +315,7 @@ export class FighterTvcFcs {
   }
 
   /**
-   * 实时计算全部喷口轴对瞬时质心的 3xM 矢量力矩控制效能矩阵 B_tvc，
+   * 实时按预计算单位推力导数与瞬时质心合成 3xM 矢量力矩控制效能矩阵 B_tvc，
    * 并求解加权阻尼最小二乘：(B^T W B + lambda I) delta = B^T W M_des。
    */
   private allocateTvcMoments(
@@ -274,59 +327,66 @@ export class FighterTvcFcs {
     const M = this.totalNozzleAxes;
     if (M === 0) return;
 
-    const eps = 1e-4;
-    const inv2Eps = 0.5 / eps;
-    this.BMat.fill(0);
-
-    let col = 0;
-    for (let uIdx = 0; uIdx < this.units.length; uIdx++) {
-      const nozzle = this.units[uIdx]!.nozzle;
-      const thrustN = engineGrossThrustsN[uIdx] ?? 0;
-      const defl = this.tmpDeflPerUnit[uIdx]!;
-      defl.fill(0);
-
-      for (let aIdx = 0; aIdx < nozzle.axisCount; aIdx++) {
-        if (thrustN > 100) {
-          defl[aIdx] = eps;
-          nozzle.evaluateInPlace(thrustN, defl, cgM, this.evalPlus);
-          defl[aIdx] = -eps;
-          nozzle.evaluateInPlace(thrustN, defl, cgM, this.evalMinus);
-          defl[aIdx] = 0;
-
-          this.BMat[0 * M + col] = (this.evalPlus.momentCgNm[0]! - this.evalMinus.momentCgNm[0]!) * inv2Eps;
-          this.BMat[1 * M + col] = (this.evalPlus.momentCgNm[1]! - this.evalMinus.momentCgNm[1]!) * inv2Eps;
-          this.BMat[2 * M + col] = (this.evalPlus.momentCgNm[2]! - this.evalMinus.momentCgNm[2]!) * inv2Eps;
-        }
-        col++;
-      }
-    }
-
-    // 构造正则化法方程 (B^T W B + lambda I) x = B^T W M_des
-    let maxDiag = 0;
-    this.AMat.fill(0);
-    this.rhsVec.fill(0);
-    const wx = weights[0]!;
-    const wy = weights[1]!;
-    const wz = weights[2]!;
     const mx = desiredMomentNm[0]!;
     const my = desiredMomentNm[1]!;
     const mz = desiredMomentNm[2]!;
+    if (mx === 0 && my === 0 && mz === 0) {
+      for (let i = 0; i < this.output.nozzleAngleCmdsRad.length; i++) {
+        this.output.nozzleAngleCmdsRad[i]!.fill(0);
+      }
+      return;
+    }
+
+    const cgX = cgM[0]!;
+    const cgY = cgM[1]!;
+    const cgZ = cgM[2]!;
+    const B = this.BMat;
+    const dF = this.axisUnitForceDeriv;
+    const hPos = this.axisHingePos;
+    const uIdxArr = this.axisUnitIndex;
+
+    for (let col = 0; col < M; col++) {
+      const thrustN = engineGrossThrustsN[uIdxArr[col]!] ?? 0;
+      if (thrustN > 100) {
+        const p3 = col * 3;
+        const rx = hPos[p3]! - cgX;
+        const ry = hPos[p3 + 1]! - cgY;
+        const rz = hPos[p3 + 2]! - cgZ;
+        const fx = dF[p3]! * thrustN;
+        const fy = dF[p3 + 1]! * thrustN;
+        const fz = dF[p3 + 2]! * thrustN;
+        B[col] = ry * fz - rz * fy;
+        B[M + col] = rz * fx - rx * fz;
+        B[2 * M + col] = rx * fy - ry * fx;
+      } else {
+        B[col] = 0;
+        B[M + col] = 0;
+        B[2 * M + col] = 0;
+      }
+    }
+
+    // 构造对称正则化法方程 (B^T W B + lambda I) x = B^T W M_des
+    let maxDiag = 0;
+    const A = this.AMat;
+    const rhs = this.rhsVec;
+    const wx = weights[0]!;
+    const wy = weights[1]!;
+    const wz = weights[2]!;
 
     for (let i = 0; i < M; i++) {
-      const bi0 = this.BMat[0 * M + i]!;
-      const bi1 = this.BMat[1 * M + i]!;
-      const bi2 = this.BMat[2 * M + i]!;
-      this.rhsVec[i] = wx * bi0 * mx + wy * bi1 * my + wz * bi2 * mz;
+      const bi0 = B[i]!;
+      const bi1 = B[M + i]!;
+      const bi2 = B[2 * M + i]!;
+      rhs[i] = wx * bi0 * mx + wy * bi1 * my + wz * bi2 * mz;
 
-      for (let j = 0; j < M; j++) {
-        const bj0 = this.BMat[0 * M + j]!;
-        const bj1 = this.BMat[1 * M + j]!;
-        const bj2 = this.BMat[2 * M + j]!;
-        const val = wx * bi0 * bj0 + wy * bi1 * bj1 + wz * bi2 * bj2;
-        this.AMat[i * M + j] = val;
-        if (i === j && val > maxDiag) {
-          maxDiag = val;
-        }
+      const diagVal = wx * bi0 * bi0 + wy * bi1 * bi1 + wz * bi2 * bi2;
+      A[i * M + i] = diagVal;
+      if (diagVal > maxDiag) maxDiag = diagVal;
+
+      for (let j = i + 1; j < M; j++) {
+        const val = wx * bi0 * B[j]! + wy * bi1 * B[M + j]! + wz * bi2 * B[2 * M + j]!;
+        A[i * M + j] = val;
+        A[j * M + i] = val;
       }
     }
 
@@ -340,7 +400,7 @@ export class FighterTvcFcs {
     // 温和 Tikhonov 阻尼防止奇异与抖振
     const lambda = Math.max(1e4, maxDiag * 1e-4);
     for (let i = 0; i < M; i++) {
-      this.AMat[i * M + i] = this.AMat[i * M + i]! + lambda;
+      A[i * M + i] = A[i * M + i]! + lambda;
     }
 
     if (!this.solveLinearInPlace(M)) {
