@@ -1,7 +1,7 @@
 {
   "name": "AeroVec-6DOF 矢量飞控仿真工作台",
   "short_name": "AeroVec-6DOF",
-  "start_url": "/",
+  "start_url": "./",
   "display": "fullscreen",
   "orientation": "landscape",
   "background_color": "#060d17",
